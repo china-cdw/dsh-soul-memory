@@ -190,15 +190,79 @@ await t.test('supersedes 标记旧条目', async () => {
   assert.match(list, /已被/);
 });
 
-await t.test('核心记忆超预算时告警，注入时截断', async () => {
+let coreBaseline = '';
+await t.test('核心记忆超预算时拒绝写入，文件保持不变', async () => {
+  coreBaseline = await readFile(join(memoryDir, 'MEMORY.md'), 'utf8');
   const out = await callTool(tools1, 'memory_core', {
     action: 'append', section: '项目', text: '长'.repeat(4000),
   });
-  assert.match(out, /已超 3000 字/);
-  const section = await ctx1.sections[0].text();
-  // 截断必须自报损失量与全文位置：只说「已截断」，下一轮就会在缺一段的前提下继续推理。
-  assert.match(section, /核心记忆超出 3000 字预算，尾部 \d+ 字本轮没有注入/);
-  assert.match(section, /MEMORY\.md/);
+  assert.match(out, /拒绝写入核心记忆/);
+  assert.match(out, /超出 \d+ 字/);
+  assert.match(out, /\[err:E_CORE_FULL\]/);
+  const after = await readFile(join(memoryDir, 'MEMORY.md'), 'utf8');
+  assert.equal(after, coreBaseline, '拒绝写入后文件被改动了');
+});
+
+await t.test('replace 变长超预算也拒绝', async () => {
+  const out = await callTool(tools1, 'memory_core', {
+    action: 'replace', section: '用户', text: '长'.repeat(4000),
+  });
+  assert.match(out, /拒绝写入核心记忆/);
+  assert.match(out, /只缩短现有分节的 replace 不会被拦/);
+  const after = await readFile(join(memoryDir, 'MEMORY.md'), 'utf8');
+  assert.equal(after, coreBaseline, '拒绝写入后文件被改动了');
+});
+
+await t.test('只缩短的 replace 即使仍超预算也放行', async () => {
+  const over = [
+    '# DSH 核心记忆', '',
+    '## 用户', '- 用户偏好', '',
+    '## 环境', '- 环境事实', '',
+    '## 项目', '- ' + '长'.repeat(3500), '',
+  ].join('\n');
+  await writeFile(join(memoryDir, 'MEMORY.md'), over);
+  const out = await callTool(tools1, 'memory_core', {
+    action: 'replace', section: '项目', text: '中'.repeat(3100),
+  });
+  assert.match(out, /已替换核心记忆分节「项目」/);
+  assert.match(out, /仍超 3000 字/);
+  const after = await readFile(join(memoryDir, 'MEMORY.md'), 'utf8');
+  assert.ok(after.length > 3000, '预期仍在预算外，实际 ' + after.length);
+  assert.ok(after.length < over.length, '预期变短，实际 ' + over.length + ' -> ' + after.length);
+});
+
+await t.test('手工超预算后 remove 放行', async () => {
+  const before = await readFile(join(memoryDir, 'MEMORY.md'), 'utf8');
+  assert.ok(before.length > 3000);
+  const out = await callTool(tools1, 'memory_core', { action: 'remove', section: '项目' });
+  assert.match(out, /已删除核心记忆分节「项目」/);
+  const after = await readFile(join(memoryDir, 'MEMORY.md'), 'utf8');
+  assert.ok(after.length < 3000, '删除后仍超预算：' + after.length);
+});
+
+await t.test('连续第 4 次超预算后停止重试', async () => {
+  const over = [
+    '# DSH 核心记忆', '',
+    '## 用户', '- 用户偏好', '',
+    '## 环境', '- 环境事实', '',
+    '## 项目', '- 项目约定', '',
+  ].join('\n');
+  await writeFile(join(memoryDir, 'MEMORY.md'), over);
+  const exec = { agent: { session: { id: 'core-budget-loop-test' } } };
+  let fourth = '';
+  for (let i = 0; i < 4; i += 1) {
+    fourth = await callTool(tools1, 'memory_core', {
+      action: 'append', section: '项目', text: '长'.repeat(4000),
+    }, exec);
+  }
+  assert.match(fourth, /连续 4 次写入超出预算/);
+  assert.match(fourth, /本轮停止重试/);
+  const fifth = await callTool(tools1, 'memory_core', {
+    action: 'append', section: '项目', text: '长'.repeat(4000),
+  }, exec);
+  assert.match(fifth, /本轮停止重试/);
+  assert.equal(await readFile(join(memoryDir, 'MEMORY.md'), 'utf8'), over, '熔断后文件被改动了');
+  await writeFile(join(memoryDir, 'MEMORY.md'), coreBaseline);
 });
 
 await t.test('分节正文里的 ## 标题不切结构，且写入时降级为 ###', async () => {

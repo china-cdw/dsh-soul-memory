@@ -21,7 +21,7 @@ import { sizeReport, COMPONENTS } from './src/tree.js'
 import { createComponents, cwdForAgent } from './src/components.js'
 import { assertVerifier, validationSettings } from './src/validation.js'
 import { runChecks } from './src/probe.js'
-import { registerCoreMemory, runDreaming, setDreamGenerator, setDreamNodeProvider, setDreamRestoreProvider, setDreamRetiredListProvider, setDreamRetireProvider, setSessionSeqProvider } from './src/core-memory.js'
+import { registerCoreMemory, runDreaming, setDreamGenerator, setDreamNodeProvider, setDreamRestoreProvider, setDreamRetiredListProvider, setDreamRetireProvider, setSessionSeqProvider, resetCoreOverflowFailures } from './src/core-memory.js'
 import { snapshotGraph } from './src/memory/util.js'
 import { appendTurn, readTurns } from './src/turnlog.js'
 import { modeOf, setMode } from './src/session-modes.js'
@@ -728,6 +728,8 @@ export function apply(ctx, input = {}) {
       const sid = String(session.id)
       if (config.memory.enabled) memory.push(sid, { type: event.type, data: event.data })
       if (event.type === 'turn/end') {
+        // 回合结束清掉核心记忆超预算的熔断计数，下一轮重新给模型机会
+        resetCoreOverflowFailures(sid)
         recorder.observe(sid, event.type, event.data)
         const state = recorder.end(sid)
         if (state) {

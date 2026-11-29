@@ -568,6 +568,26 @@ function errText(e) { return '操作失败：' + (e && e.message ? e.message : S
 /** 失败结果统一带机器可读后缀，便于调用方按 code 分支而不是匹配中文。 */
 function failMessage(code, message) { return message + '\n[err:' + code + ']'; }
 
+// 核心记忆满预算的拒绝与轮内熔断，语义对齐 hermes-agent 的 MemoryStore：
+// 写入超限不落盘；同一轮连续失败超过 3 次就停手，避免把整轮预算耗在记忆侧。
+const CORE_OVERFLOW_MAX_FAILURES = 3;
+const coreOverflowFailures = new Map(); // session id -> 连续失败次数
+export function resetCoreOverflowFailures(sessionId) {
+  const key = String(sessionId ?? '').trim();
+  if (key) coreOverflowFailures.delete(key);
+}
+function coreBudgetFailure(sessionId, message) {
+  const key = String(sessionId ?? '').trim();
+  if (!key) return failMessage('E_CORE_FULL', message);
+  const count = (coreOverflowFailures.get(key) || 0) + 1;
+  if (count <= CORE_OVERFLOW_MAX_FAILURES) {
+    coreOverflowFailures.set(key, count);
+    return failMessage('E_CORE_FULL', message);
+  }
+  // 保留计数：本轮后续调用继续返回停止重试。
+  return failMessage('E_CORE_FULL', '核心记忆连续 ' + count + ' 次写入超出预算，本轮停止重试：核心记忆没有改动。先回答用户，下一轮再精简；全文仍在 ' + corePath() + '。');
+}
+
 /** 按长度截断；若截断点落在未闭合的代码围栏内，补一个关闭围栏，而不是删内容。 */
 function truncateWithFences(text, max) {
   if (text.length <= max) return text;
@@ -1246,6 +1266,7 @@ async function editCore(args, exec = null) {
         if (!e || e.code !== 'ENOENT') throw e;
       }
       const parsed = parseCoreSections(raw !== null ? raw : TEMPLATE);
+      const before = renderCore(parsed);
       const target = parsed.sections.find((s) => s.title.toLowerCase() === section.toLowerCase());
       const titles = parsed.sections.map((s) => s.title).join('、') || '（无）';
       if (action === 'remove') {
@@ -1259,9 +1280,20 @@ async function editCore(args, exec = null) {
         target.body = bodyText;
       }
       const next = renderCore(parsed);
+      const grown = next.length > before.length;
+      // 删除永远允许；替换如果只是缩短，即使还没降到预算内也允许，否则超限文件没有办法一步步精简。
+      if (action !== 'remove' && next.length > CORE_BUDGET && (action === 'append' || grown)) {
+        const over = next.length - CORE_BUDGET;
+        const sizes = parsed.sections.map((s) => s.title + ' ' + s.body.trim().length + ' 字').join('、') || '（无分节）';
+        const head = '拒绝写入核心记忆：当前 ' + before.length + '/' + CORE_BUDGET + ' 字，这次写入会让它变成 ' + next.length + ' 字，超出 ' + over + ' 字。';
+        const advice = action === 'append'
+          ? '先 replace 精简某个分节（缩短不会被拦），或 remove 不再需要的分节，腾出至少 ' + over + ' 字后再 append；不要靠注入时截断，那会丢掉尾部内容。'
+          : '把 text 改短，或先 replace/remove 其他分节腾出至少 ' + over + ' 字；只缩短现有分节的 replace 不会被拦。';
+        return coreBudgetFailure(coreSession, head + advice + '\n分节占用：' + sizes);
+      }
       await atomicWrite(corePath(), next);
       const verb = action === 'append' ? '追加' : (action === 'replace' ? '替换' : '删除');
-      const warn = next.length > CORE_BUDGET ? '（警告：核心记忆已超 ' + CORE_BUDGET + ' 字，注入时会被截断，建议尽快精简）' : '';
+      const warn = next.length > CORE_BUDGET ? '（注意：核心记忆仍超 ' + CORE_BUDGET + ' 字（' + next.length + ' 字），注入时会截断尾部；继续用 replace 精简）' : '';
       return '已' + verb + '核心记忆分节「' + section + '」。当前核心记忆 ' + next.length + ' 字符。' + warn;
     }));
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
