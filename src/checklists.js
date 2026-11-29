@@ -80,7 +80,11 @@ export async function readChecklistTemplate() {
     throw e
   }
   let parsed
-  try { parsed = JSON.parse(text) } catch { throw new Error('清单模板不是合法 JSON：' + checklistTemplatePath()) }
+  try { parsed = JSON.parse(text) } catch {
+    // 回给模型/页面的提示不带本机绝对路径；详细位置只进宿主日志。
+    console.error('dsh-soul-memory: 清单模板不是合法 JSON：' + checklistTemplatePath())
+    throw new Error('清单模板不是合法 JSON：CHECKLISTS.template.json，请修正 $DSH_HOME/memory/ 下该文件')
+  }
   return normalizeTemplate(parsed)
 }
 

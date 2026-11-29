@@ -39,6 +39,7 @@ import {
 import { abandonQuestion, closeQuestion, listQuestions, openQuestion, questionLine, touchQuestion } from './questions.js';
 import { checklistSummary, initChecklist, setChecklistItem } from './checklists.js';
 import { EVIDENCE_PRIORITIES, evidenceBrief, evidenceLines, normalizeEvidenceList } from './evidence.js';
+import { noteIsSensitive } from './note-sensitivity.js';
 import { registerCodingRules } from './coding.js';
 import { readUiSettings, uiSettingsPath } from './ui-settings.js';
 import { MODE_LABELS, SESSION_MODES, modeOf, setMode } from './session-modes.js';
@@ -696,19 +697,23 @@ function renderSectionText() {
 }
 
 // 正文缓存：搜索与查重不再每条笔记每次读盘。
+// 同时缓存 front-matter：搜索要把「写入后手工标敏感」也算进去，不能只看索引。
 // 失效点：文件 mtime/size 变化（外部编辑也能感知）、写入、删除、索引重建。
-const bodyCache = new Map(); // id -> { body, mtimeMs, size }
-async function readNoteBody(id) {
+const bodyCache = new Map(); // id -> { body, meta, mtimeMs, size }
+async function readNoteCached(id) {
   const file = join(notesDir(), id + '.md');
   let st = null;
-  try { st = await stat(file); } catch { bodyCache.delete(id); return ''; }
+  try { st = await stat(file); } catch { bodyCache.delete(id); return { body: '', meta: {} }; }
   const hit = bodyCache.get(id);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.body;
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit;
   let body = '';
-  try { body = parseNoteFile(await readFile(file, 'utf8')).body; } catch { body = ''; }
-  bodyCache.set(id, { body, mtimeMs: st.mtimeMs, size: st.size });
-  return body;
+  let meta = {};
+  try { const parsed = parseNoteFile(await readFile(file, 'utf8')); body = parsed.body; meta = parsed.meta; } catch { body = ''; meta = {}; }
+  const entry = { body, meta, mtimeMs: st.mtimeMs, size: st.size };
+  bodyCache.set(id, entry);
+  return entry;
 }
+async function readNoteBody(id) { return (await readNoteCached(id)).body; }
 
 // ---------- 工具实现 ----------
 async function markSuperseded(target, newId) {
@@ -893,13 +898,15 @@ async function searchNotes(args, graphSearch, agent, bridge) {
     let folded = 0;
     // 正文走缓存：同一次搜索里每条笔记只读一次盘，重复搜索直接命中内存。
     for (const note of notes) {
-      const bodyText = await readNoteBody(note.id);
+      const cached = await readNoteCached(note.id);
+      const bodyText = cached.body;
+      const sensitive = noteIsSensitive(note, cached.meta);
       const score = scoreNote(note, query, bodyText, now);
       if (score <= 0) continue;
       const lower = ((note.title || '') + ' ' + (note.tags || []).join(' ') + ' ' + bodyText).toLowerCase();
       let matched = 0;
       for (const t of qTokens) if (lower.indexOf(t) >= 0) matched++;
-      if (matched >= needTokens || score >= 3) scored.push({ note, score, bodyText });
+      if (matched >= needTokens || score >= 3) scored.push({ note, score, bodyText, sensitive });
       else folded++;
     }
     scored.sort((a, b) => b.score - a.score);
@@ -918,9 +925,9 @@ async function searchNotes(args, graphSearch, agent, bridge) {
       const shown = scored.slice(0, limit);
       const lines = shown.map((hit) => {
         const flags = (hit.note.supersededBy ? '（已被 [' + hit.note.supersededBy + '] 取代）' : '') +
-          (hit.note.sensitive ? '（敏感内容已隐藏）' : '');
-        const body = hit.note.sensitive ? '（正文含敏感信息（凭据或个人信息），已隐藏；确需查看用 memory_read ' + hit.note.id + '）' : makeSnippet(hit.bodyText, query);
-        const evidence = evidenceBrief(hit.note.evidence, { sensitive: hit.note.sensitive === true });
+          (hit.sensitive ? '（敏感内容已隐藏）' : '');
+        const body = hit.sensitive ? '（正文含敏感信息（凭据或个人信息），已隐藏；确需查看用 memory_read ' + hit.note.id + '）' : makeSnippet(hit.bodyText, query);
+        const evidence = evidenceBrief(hit.note.evidence, { sensitive: hit.sensitive });
         return '[' + hit.note.id + '] ' + hit.note.title + '（' + (hit.note.created || '').slice(0, 10) + '）' + flags + '\n  ' +
           body + (evidence ? '\n  证据：' + evidence : '') + '\n  读取：memory_read ' + hit.note.id;
       });
@@ -980,6 +987,7 @@ async function readNote(ref) {
       return failMessage('E_READ', '记忆 [' + note.id + '] 在索引中存在但文件读取失败：' + errText(e));
     }
     const parsed = parseNoteFile(text);
+    const sensitive = noteIsSensitive(note, parsed.meta);
     const sourceLines = [];
     for (const src of (Array.isArray(parsed.meta.sources) ? parsed.meta.sources : [])) {
       let state = '未变';
@@ -994,15 +1002,15 @@ async function readNote(ref) {
       } catch { state = '已缺失'; }
       sourceLines.push('- ' + src.path + '：' + state);
     }
-    const evidence = evidenceLines(parsed.meta.evidence, { sensitive: note.sensitive === true || parsed.meta.sensitive === 'true' });
+    const evidence = evidenceLines(parsed.meta.evidence, { sensitive });
     let out = '[' + note.id + '] ' + note.title +
       (note.supersededBy ? '（已被 [' + note.supersededBy + '] 取代）' : '') +
-      (note.sensitive ? '（敏感内容）' : '') +
+      (sensitive ? '（敏感内容）' : '') +
       '\n创建：' + note.created + ((note.tags && note.tags.length) ? '\n标签：' + note.tags.join(', ') : '') +
       (note.session ? '\n来源会话：' + note.session + (Number.isInteger(note.seq) ? ' #' + note.seq + '（可 soul_expand 回看原文）' : '') : '') +
       (sourceLines.length ? '\n来源：\n' + sourceLines.join('\n') : '') +
       (evidence.length ? '\n证据：\n' + evidence.join('\n') : '') + '\n\n' +
-      (note.sensitive ? '（此条被标记为敏感（' + (note.sensitiveReason || '凭据或个人信息') + '），正文默认隐藏；下面是显式读取内容）\n\n' : '') + parsed.body;
+      (sensitive ? '（此条被标记为敏感（' + (note.sensitiveReason || parsed.meta.sensitiveReason || '凭据或个人信息') + '），正文默认隐藏；下面是显式读取内容）\n\n' : '') + parsed.body;
     if (out.length > 8000) out = truncateWithFences(out, 8000) + '\n…（内容过长已截断）';
     return out;
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }

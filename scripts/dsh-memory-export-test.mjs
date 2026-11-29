@@ -49,7 +49,7 @@ await t.test('导出稳定、按 kind 与 id 排序，不依赖 SQLite 返回顺
 await t.test('节点、边、问题都在；项目名与计数正确', async () => {
   assert.ok(markdown.includes('- 项目：演示项目（' + scope + '）'), markdown);
   assert.ok(markdown.includes('- 节点：3（活跃 3，被取代 0，已退役 0）'), markdown);
-  assert.ok(markdown.includes('- 边：1；归档笔记：0；问题：1'), markdown);
+  assert.ok(markdown.includes('- 边：1；归档笔记：0（其中历史未归属 0）；问题：1'), markdown);
   assert.ok(markdown.includes('- `n-old` —derived_from（2）→ `n-new`'), markdown);
   assert.ok(markdown.includes('[' + question.id + '] 导出时问题也要带上。'), markdown);
   assert.ok(markdown.includes('已闭合') && markdown.includes('结论：已确认导出格式。'), markdown);

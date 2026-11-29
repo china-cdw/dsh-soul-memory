@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { callTool, makeCtx, makeHome, suite, waitFor } from './_testkit.mjs';
 import { registerCoreMemory } from '../src/core-memory.js';
 import { redactEvidenceMeta } from '../src/evidence.js';
+import { noteIsSensitive } from '../src/note-sensitivity.js';
 import { checklistTemplatePath, checklistsPath } from '../src/checklists.js';
 import { projectScope } from '../src/util.js';
 import { Store } from '../src/store.js';
@@ -23,6 +24,13 @@ await waitFor(() => existsSync(join(home.dir, 'memory', 'MEMORY.md')), { label: 
 const agent = { session: { id: 'sess-evidence', header: { cwd: 'C:/proj/evidence' } } };
 const scope = projectScope(agent.session);
 const call = (name, args, who = agent) => callTool(world.tools, name, args, { agent: who });
+
+// 模拟用户直接改笔记文件：只动 front-matter，不碰索引。
+async function markSensitive(id) {
+  const file = join(home.dir, 'memory', 'notes', id + '.md');
+  const text = await readFile(file, 'utf8');
+  await writeFile(file, text.replace(/^---\n/, '---\nsensitive: true\n'), 'utf8');
+}
 
 const writeNormal = await call('memory_write', {
   title: '功率确认',
@@ -93,7 +101,7 @@ await t.test('导出带本项目的笔记与证据，但不带正文、敏感摘
   assert.equal(markdown.includes('患者自述剂量'), false, '敏感摘录不应导出');
   assert.equal(markdown.includes(phone), false, '号码不应导出');
   assert.equal(markdown.includes('厂家确认额定功率为'), false, '导出不应带笔记正文');
-  assert.match(markdown, /归档笔记：3/);
+  assert.match(markdown, /归档笔记：3（其中历史未归属 0）/);
 });
 
 await t.test('敏感 front-matter 的 evidence 摘录被路由遮蔽', async () => {
@@ -101,6 +109,56 @@ await t.test('敏感 front-matter 的 evidence 摘录被路由遮蔽', async () 
   const redacted = redactEvidenceMeta(raw);
   assert.equal(redacted.includes('秘密摘录'), false, redacted);
   assert.ok(redacted.includes('a.pdf'), redacted);
+});
+
+await t.test('写入后手工标敏感：读取、检索、导出与路由都不出摘录', async () => {
+  const res = await call('memory_write', {
+    title: '手工标敏感',
+    content: '这条正文本身不敏感。',
+    evidence: [{ path: '手工确认.pdf', locator: '第 1 页', quote: '内部摘录 ABCXYZ', priority: '确认函' }],
+  });
+  const id = /\[([^\]]+)\]/.exec(res)[1];
+  await markSensitive(id);
+  const read = await call('memory_read', { id });
+  assert.equal(read.includes('内部摘录 ABCXYZ'), false, read);
+  const search = await call('memory_search', { query: '手工标敏感' });
+  assert.equal(search.includes('内部摘录 ABCXYZ'), false, search);
+  const dbPath = join(home.dir, 'dsh-soul', 'desktop', 'evolve.sqlite');
+  const markdown = await buildMarkdown({ dbPath, scope, now: Date.UTC(2026, 0, 15), label: '证据项目' });
+  assert.equal(markdown.includes('内部摘录 ABCXYZ'), false, markdown);
+  assert.ok(markdown.includes('手工确认.pdf'), markdown);
+  assert.equal(noteIsSensitive(null, 'sensitive: true\nevidence: []'), true);
+});
+
+await t.test('没有 scope 的历史笔记也导出，并标注历史未归属', async () => {
+  const indexFile = join(home.dir, 'memory', 'index.json');
+  const index = JSON.parse(await readFile(indexFile, 'utf8'));
+  index.notes.push({
+    id: 'legacy-note', title: '历史结论', tags: ['旧项目'],
+    created: '2025-01-02T00:00:00.000Z', updated: '2025-01-02T00:00:00.000Z', size: 1,
+    evidence: [{ path: '旧确认函.pdf', locator: '第 2 页', quote: '历史摘录 LEGACY', priority: '确认函' }],
+  });
+  index.notes.push({
+    id: 'session-note', title: '会话级结论', tags: ['旧会话'], scope: 'session:legacy',
+    created: '2025-01-03T00:00:00.000Z', updated: '2025-01-03T00:00:00.000Z', size: 1,
+    evidence: [{ path: '会话记录.pdf', locator: '第 4 页', quote: '会话摘录 SESSION', priority: '其他' }],
+  });
+  await writeFile(indexFile, JSON.stringify(index, null, 2), 'utf8');
+  await writeFile(join(home.dir, 'memory', 'notes', 'legacy-note.md'),
+    '---\nid: legacy-note\ntitle: 历史结论\ntags: 旧项目\ncreated: 2025-01-02T00:00:00.000Z\nupdated: 2025-01-02T00:00:00.000Z\n---\n\n历史正文\n', 'utf8');
+  await writeFile(join(home.dir, 'memory', 'notes', 'session-note.md'),
+    '---\nid: session-note\ntitle: 会话级结论\ntags: 旧会话\nscope: session:legacy\ncreated: 2025-01-03T00:00:00.000Z\nupdated: 2025-01-03T00:00:00.000Z\n---\n\n会话正文\n', 'utf8');
+  const dbPath = join(home.dir, 'dsh-soul', 'desktop', 'evolve.sqlite');
+  const before = await buildMarkdown({ dbPath, scope, now: Date.UTC(2026, 0, 15), label: '证据项目' });
+  assert.ok(before.includes('历史结论'), before);
+  assert.equal((before.match(/- 归属：未归属项目（历史笔记）/g) || []).length, 2, before);
+  assert.ok(before.includes('历史摘录 LEGACY'), before);
+  assert.ok(before.includes('会话摘录 SESSION'), before);
+  assert.match(before, /归档笔记：6（其中历史未归属 2）/);
+  await markSensitive('legacy-note');
+  const after = await buildMarkdown({ dbPath, scope, now: Date.UTC(2026, 0, 15), label: '证据项目' });
+  assert.equal(after.includes('历史摘录 LEGACY'), false, after);
+  assert.ok(after.includes('旧确认函.pdf'), after);
 });
 
 await home.cleanup();
@@ -160,6 +218,14 @@ await t.test('勾选不存在的清单项会报错，不会静默成功', async 
   const res = await listCall('memory_checklist', { action: 'check', id: 'c99' });
   assert.match(res, /E_ARG/);
   assert.match(res, /清单里没有这一项/);
+});
+
+await t.test('模板坏 JSON 的提示不含本机绝对路径', async () => {
+  await writeFile(checklistTemplatePath(), '{ 不是 JSON', 'utf8');
+  const res = await listCall('memory_checklist', { action: 'init', reset: true }, bAgent);
+  assert.equal(/[A-Za-z]:[\\/]/.test(res), false, res);
+  assert.ok(res.includes('CHECKLISTS.template.json'), res);
+  assert.ok(res.includes('$DSH_HOME/memory/'), res);
 });
 
 const offHome = await makeHome('dsh-soul-checklist-off-');
