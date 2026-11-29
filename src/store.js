@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { hash, id, day, clean, bounded, redact, redactData, redactText, terms as termSet, sameTask } from './util.js'
 import { segment } from './span-index.js'
-import { detectPii } from './memory/pii.js'
+import { piiKinds, PII_LABELS } from './memory/pii.js'
+import { memoryPath } from './memory/util.js'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
 export const MAX_SPANS_PER_SCOPE = 20000
@@ -31,6 +32,7 @@ const parseJson = (value, fallback) => {
  */
 export class Store {
   constructor(path, { now = Date.now, maxNodes = 500 } = {}) {
+    this.path = path
     this.now = now
     // The configured cap, so the automatic prune after every write honours `memory.maxNodes`
     // instead of a hard-coded 500 that only `/mem prune` could override.
@@ -44,9 +46,11 @@ export class Store {
     const version = this.db.prepare('PRAGMA user_version').get().user_version
     if (version > SCHEMA_VERSION) {
       this.db.close()
-      throw new Error(`数据库版本 ${version} 高于插件支持的 ${SCHEMA_VERSION}`)
+      throw new Error(`数据库版本 ${version} 高于插件支持的 ${SCHEMA_VERSION}（${path}）`)
     }
     try {
+      // 升级前先整库备份：schema 9 的自动回填已经证明「先改再想」不可逆，备份失败就不迁移。
+      if (path !== ':memory:' && version > 0 && version < SCHEMA_VERSION) this.backupBeforeMigration(version)
       // The span index is derived data, so a shape change drops and rebuilds it. That rebuild
       // must happen exactly once, on migration — putting it in the CREATE block below wiped the
       // index on every process start, which silently destroyed cross-session memory.
@@ -190,7 +194,8 @@ export class Store {
           state TEXT NOT NULL DEFAULT 'active',
           created INTEGER NOT NULL,
           seen INTEGER NOT NULL,
-          sensitive INTEGER NOT NULL DEFAULT 0);
+          sensitive INTEGER NOT NULL DEFAULT 0,
+          sensitive_reason TEXT);
         CREATE INDEX IF NOT EXISTS node_scope ON node(scope, state, kind, seen);
         CREATE INDEX IF NOT EXISTS node_anchor ON node(scope, anchor);
 
@@ -219,7 +224,9 @@ export class Store {
           kind TEXT NOT NULL DEFAULT '',
           hash TEXT NOT NULL,
           text TEXT NOT NULL,
-          bytes INTEGER NOT NULL);
+          bytes INTEGER NOT NULL,
+          sensitive INTEGER NOT NULL DEFAULT 0,
+          sensitive_reason TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS span_hash ON span(scope, hash);
         CREATE INDEX IF NOT EXISTS span_seq ON span(scope, session, seq);
         CREATE TABLE IF NOT EXISTS span_meta(
@@ -240,14 +247,19 @@ export class Store {
 
         COMMIT;
       `)
-      // Version 1 databases predate the lesson column; CREATE TABLE IF NOT EXISTS cannot add
-      // it, so migrate explicitly before declaring the schema current.
-      const episodeColumns = this.db.prepare('PRAGMA table_info(episode)').all().map(c => c.name)
-      if (!episodeColumns.includes('lesson')) this.db.exec('ALTER TABLE episode ADD COLUMN lesson TEXT')
-      this.db.exec('CREATE INDEX IF NOT EXISTS episode_lesson ON episode(lesson)')
-      const nodeColumns = this.db.prepare('PRAGMA table_info(node)').all().map(c => c.name)
-      if (!nodeColumns.includes('sensitive')) this.db.exec('ALTER TABLE node ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0')
+      // ALTERs run inside the same write transaction as the data migrations, and the column
+      // list is re-read *after* BEGIN IMMEDIATE. Two DSH processes opening one v8 file used to
+      // both see "no sensitive column", then the loser hit "duplicate column" and closed the
+      // whole graph; the write lock now serialises the check and the ALTER together.
       this.tx(() => {
+        const columns = (table) => this.db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
+        if (!columns('episode').includes('lesson')) this.db.exec('ALTER TABLE episode ADD COLUMN lesson TEXT')
+        this.db.exec('CREATE INDEX IF NOT EXISTS episode_lesson ON episode(lesson)')
+        if (!columns('node').includes('sensitive')) this.db.exec('ALTER TABLE node ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0')
+        if (!columns('node').includes('sensitive_reason')) this.db.exec('ALTER TABLE node ADD COLUMN sensitive_reason TEXT')
+        if (!columns('span').includes('sensitive')) this.db.exec('ALTER TABLE span ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0')
+        if (!columns('span').includes('sensitive_reason')) this.db.exec('ALTER TABLE span ADD COLUMN sensitive_reason TEXT')
+
         if (version < 3) this.scrubObservationData()
         // v7: spans used to be stored verbatim. Redact them in place rather than dropping the
         // table, because spans from earlier sessions cannot be re-ingested.
@@ -259,19 +271,32 @@ export class Store {
             if (claim !== row.claim) update.run(claim, JSON.stringify(termSet(claim)), row.id)
           }
         }
-        if (version < 9) {
-          const mark = this.db.prepare('UPDATE node SET sensitive=1 WHERE id=?')
-          for (const row of this.db.prepare('SELECT id, claim FROM node').all()) {
-            if (detectPii(row.claim)) mark.run(row.id)
-          }
+        // v9 的自动回填已经写进库里的标记保留（删掉等于悄悄改用户数据），但把来源写清楚，
+        // 并交给 memory_sensitive list/unsensitive 复核撤销；新库与未标记节点不再自动标。
+        if (version < 10) {
+          this.db.prepare("UPDATE node SET sensitive_reason='历史标记（0.4.20 自动标记，请复核）' WHERE sensitive=1 AND (sensitive_reason IS NULL OR sensitive_reason='')").run()
         }
         this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
       })
-      if (version < 8) this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      if (version > 0 && version < 8) this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     } catch (error) {
       this.db.close()
-      throw error
+      throw new Error(`打开记忆数据库失败（${path}，schema ${version}）：${error?.message ?? error}`)
     }
+  }
+
+  /** Copy the database to <DSH home>/memory/backups before any schema change. */
+  backupBeforeMigration(version) {
+    const dir = memoryPath('backups')
+    mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const file = join(dir, `schema${version}-${stamp}-${Math.random().toString(36).slice(2, 6)}.db`)
+    try {
+      this.db.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`)
+    } catch (error) {
+      throw new Error(`升级前备份失败，未迁移（${file}）：${error?.message ?? error}`)
+    }
+    return file
   }
 
   close() { try { this.db.close() } catch { /* already closed */ } }
@@ -659,16 +684,22 @@ export class Store {
       // 恢复只走显式的 dreaming restore。
       const insert = this.db.prepare(`INSERT INTO node(
         id,scope,kind,claim,terms,anchor,hash,source,seq,pin,valid_from,valid_to,recorded_at,
-        weight,support,hits,state,created,seen,sensitive) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        weight,support,hits,state,created,seen,sensitive,sensitive_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET support=support+1, claim=excluded.claim,
         sensitive=MAX(node.sensitive, excluded.sensitive),
+        sensitive_reason=COALESCE(excluded.sensitive_reason, node.sensitive_reason),
         seen=CASE WHEN node.state='active' THEN excluded.seen ELSE node.seen END`)
       for (const node of nodes) {
         const claim = bounded(redactText(String(node.claim ?? '')), 400)
-        const sensitive = node.sensitive || detectPii(claim) ? 1 : 0
+        const kinds = piiKinds(claim)
+        const sensitive = node.sensitive || kinds.length ? 1 : 0
+        // 没有原因位的敏感标记等于不可复核：记下命中的类别，manual 标记也写清楚。
+        const reason = node.sensitive_reason
+          || (kinds.length ? kinds.map(kind => PII_LABELS[kind]).filter(Boolean).join('、') : '')
+          || (node.sensitive ? '手动标记' : null)
         insert.run(node.id, scope, String(node.kind), claim, JSON.stringify(termSet(claim)),
           node.anchor ?? null, node.hash ?? null, node.source ?? null, Number(node.seq) || 0,
-          node.pin ? 1 : 0, now, null, now, 1, 1, 0, 'active', now, now, sensitive)
+          node.pin ? 1 : 0, now, null, now, 1, 1, 0, 'active', now, now, sensitive, reason)
       }
       const link = this.db.prepare('INSERT OR IGNORE INTO edge(id,scope,src,dst,rel,w,created) VALUES (?,?,?,?,?,?,?)')
       for (const edge of edges) {
@@ -878,14 +909,29 @@ export class Store {
        src IN (SELECT id FROM node WHERE scope=? AND state='active')
        AND dst IN (SELECT id FROM node WHERE scope=? AND state='active') GROUP BY rel`).all(scope, scope, scope)
       .map(row => [row.rel, { n: row.n, avg: row.avg }]))
-    const hubs = this.db.prepare(`SELECT n.id, n.kind, n.claim, COUNT(e.id) degree, ROUND(MAX(e.w),2) peak
+    const hubs = this.db.prepare(`SELECT n.id, n.kind, n.claim, n.sensitive, COUNT(e.id) degree, ROUND(MAX(e.w),2) peak
       FROM node n JOIN edge e ON (e.src = n.id OR e.dst = n.id)
       JOIN node o ON o.id = CASE WHEN e.src = n.id THEN e.dst ELSE e.src END
-      WHERE n.scope=? AND n.state='active' AND o.state='active' GROUP BY n.id ORDER BY degree DESC, peak DESC LIMIT 5`).all(scope)
+      WHERE n.scope=? AND n.state='active' AND o.state='active' GROUP BY n.id ORDER BY degree DESC, peak DESC LIMIT 5`)
+      .all(scope)
+      // 度数照算，正文不能出库：/mem stats 与 /mem graph 原来把 claim 原样 JSON 返回。
+      .map(row => ({ ...row, claim: row.sensitive ? '〔敏感内容已隐藏〕' : row.claim }))
     const edges = this.db.prepare(`SELECT COUNT(*) n FROM edge WHERE scope=? AND
       src IN (SELECT id FROM node WHERE scope=? AND state='active')
       AND dst IN (SELECT id FROM node WHERE scope=? AND state='active')`).get(scope, scope, scope)?.n ?? 0
     return { edges, byRel, hubs }
+  }
+
+  /** Nodes a person may need to review and un-mark, newest first. */
+  sensitiveNodes(scope, limit = 50) {
+    return this.db.prepare("SELECT * FROM node WHERE scope=? AND state='active' AND sensitive=1 ORDER BY seen DESC LIMIT ?")
+      .all(scope, limit).map(row => this.parseNode(row))
+  }
+
+  /** Clear a node's sensitive bit so it can enter the injection pool again. */
+  clearNodeSensitive(scope, nodeId) {
+    return this.db.prepare('UPDATE node SET sensitive=0, sensitive_reason=NULL WHERE scope=? AND id=? AND sensitive=1')
+      .run(scope, nodeId).changes ?? 0
   }
 
   // -- span index ----------------------------------------------------------
@@ -901,10 +947,11 @@ export class Store {
     if (!rows?.length) return 0
     let added = 0
     this.tx(() => {
-      const insert = this.db.prepare('INSERT OR IGNORE INTO span(scope,session,seq,kind,hash,text,bytes) VALUES (?,?,?,?,?,?,?)')
+      const insert = this.db.prepare('INSERT OR IGNORE INTO span(scope,session,seq,kind,hash,text,bytes,sensitive,sensitive_reason) VALUES (?,?,?,?,?,?,?,?,?)')
       const index = this.db.prepare('INSERT INTO span_fts(rowid, text, scope, session, seq) VALUES (?,?,?,?,?)')
       for (const row of rows) {
-        const result = insert.run(scope, session, row.seq, String(row.kind ?? ''), row.hash, row.text, Buffer.byteLength(row.text))
+        const result = insert.run(scope, session, row.seq, String(row.kind ?? ''), row.hash, row.text, Buffer.byteLength(row.text),
+          row.sensitive ? 1 : 0, row.sensitiveReason ?? null)
         if (!result.changes) continue
         // rowid ties the FTS row to the span row, so a result can carry its session and seq
         // without a second lookup — and without the seq collision two sessions would cause.
@@ -953,7 +1000,7 @@ export class Store {
   searchSpans(scope, match, limit, { external = null } = {}) {
     const filter = external === true ? " AND s.session LIKE '%:%'"
       : external === false ? " AND s.session NOT LIKE '%:%'" : ''
-    return this.db.prepare(`SELECT s.seq, s.session, s.text, bm25(span_fts) score
+    return this.db.prepare(`SELECT s.seq, s.session, s.text, s.sensitive, s.sensitive_reason, bm25(span_fts) score
       FROM span_fts JOIN span s ON s.id = span_fts.rowid
       WHERE span_fts MATCH ? AND span_fts.scope=?${filter}
       ORDER BY score LIMIT ?`).all(match, scope, limit)
@@ -967,7 +1014,7 @@ export class Store {
     const escaped = text.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
     const filter = external === true ? " AND session LIKE '%:%'"
       : external === false ? " AND session NOT LIKE '%:%'" : ''
-    return this.db.prepare(`SELECT seq, session, text FROM span WHERE scope=? AND text LIKE ? ESCAPE '\\'${filter} ORDER BY seq DESC LIMIT ?`)
+    return this.db.prepare(`SELECT seq, session, text, sensitive, sensitive_reason FROM span WHERE scope=? AND text LIKE ? ESCAPE '\\'${filter} ORDER BY seq DESC LIMIT ?`)
       .all(scope, `%${escaped}%`, limit)
   }
 

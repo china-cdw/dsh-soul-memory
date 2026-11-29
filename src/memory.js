@@ -547,9 +547,14 @@ export function consolidate(store, scope, options) {
 }
 
 export const view = node => ({
-  id: node.id, kind: node.kind, claim: node.claim, anchor: node.anchor ?? null,
+  id: node.id, kind: node.kind,
+  // 敏感节点仍参与度数、排序与邻居统计，但正文绝不能出现在工具输出里：
+  // /mem graph、neighbourhood 与 soul_recall 的联想都走这个视图。
+  claim: node.sensitive ? '〔敏感内容已隐藏〕' : node.claim,
+  anchor: node.anchor ?? null,
   pin: Boolean(node.pin), weight: Number(node.weight) || 1, hits: Number(node.hits) || 0,
   state: node.state,
+  ...(node.sensitive ? { sensitiveReason: node.sensitive_reason ?? null } : {}),
   // `valid_to` is set when a later claim replaced this one. Recall says so explicitly, because
   // a stale fact returned as current is worse than a stale fact returned as stale.
   ...(node.valid_to ? { supersededAt: Number(node.valid_to) } : {}),

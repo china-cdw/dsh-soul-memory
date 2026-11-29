@@ -197,6 +197,7 @@ function noteFileText(meta, content) {
     (Number.isInteger(meta.seq) ? 'seq: ' + meta.seq + '\n' : '') +
     (meta.supersededBy ? 'supersededBy: ' + meta.supersededBy + '\n' : '') +
     (meta.sensitive ? 'sensitive: true\n' : '') +
+    (meta.sensitive && meta.sensitiveReason ? 'sensitiveReason: ' + meta.sensitiveReason + '\n' : '') +
     (meta.sources ? 'sources: ' + JSON.stringify(meta.sources) + '\n' : '') +
     '---\n\n' + content + '\n';
 }
@@ -412,6 +413,7 @@ async function rebuildIndexLocked({ persist = true } = {}) {
         size: text.length,
         ...(parsed.meta.supersededBy ? { supersededBy: parsed.meta.supersededBy } : {}),
         ...(parsed.meta.sensitive === 'true' ? { sensitive: true } : {}),
+        ...(parsed.meta.sensitive === 'true' && parsed.meta.sensitiveReason ? { sensitiveReason: parsed.meta.sensitiveReason } : {}),
       });
     } catch { /* 跳过无法解析的文件 */ }
   }
@@ -492,9 +494,13 @@ async function reconcileIndexLocked() {
       delete next.supersededBy
       if (parsed.meta.supersededBy) next.supersededBy = parsed.meta.supersededBy
       delete next.sensitive
-      if (parsed.meta.sensitive === 'true') next.sensitive = true
+      delete next.sensitiveReason
+      if (parsed.meta.sensitive === 'true') {
+        next.sensitive = true
+        if (parsed.meta.sensitiveReason) next.sensitiveReason = parsed.meta.sensitiveReason
+      }
       delete next.missing
-      const same = ['title', 'created', 'updated', 'size', 'supersededBy', 'sensitive', 'missing']
+      const same = ['title', 'created', 'updated', 'size', 'supersededBy', 'sensitive', 'sensitiveReason', 'missing']
         .every((key) => JSON.stringify(prev[key]) === JSON.stringify(next[key]))
         && JSON.stringify(prev.tags || []) === JSON.stringify(next.tags || [])
       if (!same) { byId.set(id, next); changed = true }
@@ -509,6 +515,7 @@ async function reconcileIndexLocked() {
       size: parsed.meta.size ? Number(parsed.meta.size) : 0,
       ...(parsed.meta.supersededBy ? { supersededBy: parsed.meta.supersededBy } : {}),
       ...(parsed.meta.sensitive === 'true' ? { sensitive: true } : {}),
+      ...(parsed.meta.sensitive === 'true' && parsed.meta.sensitiveReason ? { sensitiveReason: parsed.meta.sensitiveReason } : {}),
     });
     changed = true;
   }
@@ -968,7 +975,7 @@ async function readNote(ref) {
       '\n创建：' + note.created + ((note.tags && note.tags.length) ? '\n标签：' + note.tags.join(', ') : '') +
       (note.session ? '\n来源会话：' + note.session + (Number.isInteger(note.seq) ? ' #' + note.seq + '（可 soul_expand 回看原文）' : '') : '') +
       (sourceLines.length ? '\n来源：\n' + sourceLines.join('\n') : '') + '\n\n' +
-      (note.sensitive ? '（此条被守卫标记为敏感（凭据或个人信息），正文默认隐藏；下面是显式读取内容）\n\n' : '') + parsed.body;
+      (note.sensitive ? '（此条被标记为敏感（' + (note.sensitiveReason || '凭据或个人信息') + '），正文默认隐藏；下面是显式读取内容）\n\n' : '') + parsed.body;
     if (out.length > 8000) out = truncateWithFences(out, 8000) + '\n…（内容过长已截断）';
     return out;
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
@@ -1028,6 +1035,95 @@ async function deleteNote(ref) {
       sectionCache = null;
       return { notes: next, value: '已删除记忆 [' + note.id + '] ' + note.title + '。' };
     }));
+  } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
+}
+
+/** 撤销一条归档笔记的敏感标记；返回状态给工具层，决定是否继续找图谱节点。 */
+async function unsensitiveNote(ref) {
+  const refClean = normalizeRef(ref);
+  if (!refClean) return { status: 'not-found' };
+  try {
+    return await enqueue(() => withLockedIndex(async (notes) => {
+      const matches = notes.filter((n) => n.id === refClean || n.id.indexOf(refClean) === 0);
+      if (matches.length === 0) return { value: { status: 'not-found' } };
+      if (matches.length > 1) {
+        return { value: { status: 'ambiguous', candidates: matches.map((n) => ({ id: n.id, title: n.title })) } };
+      }
+      const note = matches[0];
+      if (!note.sensitive) return { value: { status: 'clean', id: note.id, title: note.title } };
+      const file = join(notesDir(), note.id + '.md');
+      let text = '';
+      try {
+        text = await readFile(file, 'utf8');
+      } catch (e) {
+        return { value: { status: 'error', message: errText(e) } };
+      }
+      const parsed = parseNoteFile(text);
+      const meta = { ...parsed.meta };
+      meta.tags = String(meta.tags || '').split(',').map((s) => s.trim()).filter(Boolean);
+      delete meta.sensitive;
+      delete meta.sensitiveReason;
+      meta.updated = new Date().toISOString();
+      const fileText = noteFileText(meta, parsed.body.replace(/\n+$/, ''));
+      await atomicWrite(file, fileText);
+      bodyCache.delete(note.id);
+      sectionCache = null;
+      const next = notes.map((n) => {
+        if (n.id !== note.id) return n;
+        const copy = { ...n, updated: meta.updated };
+        delete copy.sensitive;
+        delete copy.sensitiveReason;
+        return copy;
+      });
+      return { notes: next, value: { status: 'ok', id: note.id, title: note.title } };
+    }));
+  } catch (e) { return { status: 'error', message: errText(e) }; }
+}
+
+/** list / unsensitive：只给标题与类别，正文永远不出现在这个工具的回复里。 */
+async function sensitiveTool(args, exec, { sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null } = {}) {
+  const action = String(args.action || '');
+  try {
+    if (action === 'list') {
+      const notes = (await loadIndex()).filter((n) => n.sensitive);
+      let nodes = [];
+      if (sensitiveNodes) {
+        try { nodes = (await sensitiveNodes(exec?.agent ?? null)) || []; } catch { nodes = []; }
+      }
+      if (!notes.length && !nodes.length) return '没有标记为敏感的内容。';
+      const parts = [];
+      if (notes.length) {
+        parts.push('敏感笔记 ' + notes.length + ' 条（正文不显示，显式 memory_read 才可见）：\n' + notes.slice(0, 20).map((n) =>
+          '- [' + n.id + '] ' + n.title + '（' + (n.sensitiveReason || '个人信息或凭据') + '，' + (n.created || '').slice(0, 10) + '）').join('\n'));
+      }
+      if (nodes.length) {
+        parts.push('敏感图谱节点 ' + nodes.length + ' 个（不进入系统提示与联想）：\n' + nodes.slice(0, 20).map((n) =>
+          '- [' + n.id + '] ' + (n.kind || 'node') + '（' + (n.reason || '个人信息') + '）').join('\n'));
+      }
+      return parts.join('\n\n') + '\n\n用 action=unsensitive 加 id 撤销一条；撤销后它会重新进入注入与检索。';
+    }
+    if (action === 'unsensitive') {
+      const ref = String(args.id || '').trim();
+      if (!ref) return failMessage('E_ARG', '撤销失败：id 不能为空。先用 action=list 查看被标记的条目。');
+      const note = await unsensitiveNote(ref);
+      if (note.status === 'ok') {
+        if (auditSensitive) {
+          try { await auditSensitive(exec?.agent ?? null, { target: 'note', id: note.id, title: note.title }); } catch { /* 审计失败不影响撤销 */ }
+        }
+        return '已撤销笔记 [' + note.id + '] ' + note.title + ' 的敏感标记；它已重新进入检索与上下文组装。';
+      }
+      if (note.status === 'ambiguous') {
+        return failMessage('E_AMBIGUOUS', 'id 有歧义，请精确指定：\n' + note.candidates.map((n) => '- [' + n.id + '] ' + n.title).join('\n'));
+      }
+      if (note.status === 'clean') return '笔记 [' + note.id + '] ' + note.title + ' 本来就没有敏感标记。';
+      if (note.status === 'error') return failMessage('E_IO', '撤销笔记失败：' + note.message);
+      if (sensitiveNodes && unsensitiveNode) {
+        const changed = await unsensitiveNode(exec?.agent ?? null, ref);
+        if (changed) return '已撤销图谱节点 [' + ref + '] 的敏感标记；它已重新进入注入池。';
+      }
+      return failMessage('E_NOT_FOUND', '没有找到带敏感标记的笔记或图谱节点「' + ref + '」。');
+    }
+    return failMessage('E_ARG', 'action 只能是 list / unsensitive。');
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
@@ -1559,7 +1655,7 @@ async function tierTool(args = {}, exec = null, hooks = {}) {
   } catch (e) { return failMessage('E_INTERNAL', errText(e)) }
 }
 
-export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, core = true } = {}) {
+export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, core = true } = {}) {
   const bridgeCfg = bridge && typeof bridge === 'object' ? bridge : null
   dreamingCfg = { ...DREAMING_DEFAULTS, ...(dreaming && typeof dreaming === 'object' ? dreaming : {}) };
   setDreamGenerator(generate);
@@ -1719,6 +1815,20 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
         required: ['action'],
       },
       execute: (args, exec) => tierTool(args, exec, { graphNodes, retireNodes, restoreNodes }),
+    },
+    {
+      name: 'memory_sensitive',
+      description: '管理「敏感」标记：list 列出被标敏感的归档笔记与图谱节点（只给标题/类别，不露正文）；unsensitive 按 id 撤销一条，撤销后重新进入注入与检索，并写审计。用于误标或确认可以公开的记忆。',
+      notes: 'list 只读；unsensitive 改写笔记 front-matter 或图谱节点位，并写 ledger；不调用模型、不花钱。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['list', 'unsensitive'], description: 'list=看被标记的条目；unsensitive=撤销一条' },
+          id: { type: 'string', description: 'action=unsensitive 时要撤销的笔记 id 或图谱节点 id（支持唯一前缀）' },
+        },
+        required: ['action'],
+      },
+      execute: (args, exec) => sensitiveTool(args, exec, { sensitiveNodes, unsensitiveNode, auditSensitive }),
     },
     {
       name: 'memory_backup',

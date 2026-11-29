@@ -7,8 +7,10 @@ const DAY = 86400000;
 export function staleSuffix(recordedAt, { days = 0, now = Date.now() } = {}) {
   if (!days || days <= 0) return '';
   const at = Number(recordedAt) || 0;
-  if (!at) return '';
+  // 时间戳超出 Date 能表示的范围时 toISOString 会抛异常；一条坏记录不能打断整张卡片。
+  if (!(at > 0 && at < 8.64e15)) return '';
   if (!(Number(now) - at > days * DAY)) return '';
-  const date = new Date(at).toISOString().slice(0, 10);
+  let date = '';
+  try { date = new Date(at).toISOString().slice(0, 10); } catch { return ''; }
   return '（记录于 ' + date + '，可能已过期）';
 }

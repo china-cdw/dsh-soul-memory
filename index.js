@@ -361,6 +361,33 @@ export function apply(ctx, input = {}) {
       if (!scope) return null
       try { return memoryView(store, scope, { now: Date.now() }).list } catch { return null }
     },
+    // 敏感清单只回标题类别，不回正文；撤销写库后再落一条审计，便于以后查「谁解的锁」。
+    sensitiveNodes: async agent => {
+      if (!config.memory.enabled || !store) return []
+      const scope = scopeForAgent(agent)
+      if (!scope) return []
+      try {
+        return store.sensitiveNodes(scope).map(node => ({
+          id: node.id, kind: node.kind, reason: node.sensitive_reason || null,
+        }))
+      } catch { return [] }
+    },
+    unsensitiveNode: async (agent, nodeId) => {
+      if (!config.memory.enabled || !store) return 0
+      const scope = scopeForAgent(agent)
+      if (!scope) return 0
+      const changed = store.clearNodeSensitive(scope, nodeId)
+      if (changed) {
+        try { store.log({ scope, action: 'memory/unsensitive', actor: 'user', detail: { target: 'node', id: nodeId } }) } catch { /* 审计失败不影响撤销 */ }
+      }
+      return changed
+    },
+    auditSensitive: async (agent, detail) => {
+      if (!config.memory.enabled || !store) return
+      const scope = scopeForAgent(agent)
+      if (!scope) return
+      try { store.log({ scope, action: 'memory/unsensitive', actor: 'user', detail: detail ?? null }) } catch { /* 审计失败不影响撤销 */ }
+    },
   })
 
   try {

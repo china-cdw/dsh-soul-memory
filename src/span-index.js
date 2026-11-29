@@ -1,6 +1,7 @@
 import { hash, redact, terms as termSet } from './util.js'
 import { densestWindow, textOfEvent } from './session-search.js'
 import { stripPrivate } from './memory/private.js'
+import { detectPii } from './memory/pii.js'
 
 /**
  * The addressable span index.
@@ -62,7 +63,12 @@ export function ingest(store, scope, session, { max = MAX_INGEST_PER_CALL, budge
       // must pass the same denylist as every other write before it reaches disk.
       const text = redact(stripPrivate(textOfEvent(event)).text).trim()
       if (!text) continue
-      rows.push({ seq, kind: String(event.type ?? ''), text, indexText: segment(text), hash: hash(text) })
+      // Span 是唯一逐字保存历史的地方：PII 必须在入库时就标记，查询时才不必依赖调用方自觉。
+      const pii = detectPii(text)
+      rows.push({
+        seq, kind: String(event.type ?? ''), text, indexText: segment(text), hash: hash(text),
+        sensitive: pii ? 1 : 0, sensitiveReason: pii ? pii.label : null,
+      })
     }
     added += store.putSpans(scope, sessionId, rows)
     store.setSpanWatermark(scope, sessionId, to)
@@ -106,7 +112,14 @@ export function searchIndex(store, scope, query, { limit = 3, maxBytes = 4000, m
     // 剩余预算不够一整段时，截到剩余长度收下，而不是 continue 把后面的命中全丢掉：
     // 原来预算还剩一大半就提前结束，返回的段数比 maxBytes 允许的少很多。
     const room = maxBytes - bytes
-    const text = densestWindow(String(row.text ?? ''), Math.min(maxSpanBytes, Math.max(room, 80)), needles)
+    const raw = String(row.text ?? '')
+    // 旧库里的 span 可能还没标记；查询时再识别一次，命中就整段遮蔽而不是丢掉这条，
+    // 否则模型会以为「没有这段历史」。遮蔽文本保留类别，说明为什么看不到正文。
+    const pii = row.sensitive ? null : detectPii(raw)
+    const reason = row.sensitive_reason || pii?.label || '敏感内容'
+    const text = (row.sensitive || pii)
+      ? '〔含' + reason + '，已隐藏〕'
+      : densestWindow(raw, Math.min(maxSpanBytes, Math.max(room, 80)), needles)
     const price = Buffer.byteLength(text)
     if (bytes + price > maxBytes) break
     spans.push({

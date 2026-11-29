@@ -14,7 +14,7 @@ import { redact } from '../src/util.js';
 import { PRIVATE_KEY_BLOCK_RE } from '../src/memory/secrets.js';
 import { readPersona } from '../src/persona.js';
 import { normalize, extract, project } from '../src/skeleton.js'
-import { MemoryBuffer, projectionText } from '../src/memory.js';
+import { MemoryBuffer, projectionText, recall, neighbourhood } from '../src/memory.js';
 import { Store } from '../src/store.js';
 import { sessionModeIntent } from '../src/memory/mode-intent.js';
 import { createPrivateStripper, stripPrivate } from '../src/memory/private.js';
@@ -24,6 +24,10 @@ import { apply } from '../index.js';
 import { expandRange, MAX_SEQ, validateExpandArgs } from '../src/session-search.js';
 import { chunkItems, parseCleanupVerdicts } from '../src/dreaming.js';
 import { setMode } from '../src/session-modes.js';
+import { detectPii, piiKinds } from '../src/memory/pii.js';
+import { staleSuffix } from '../src/memory/staleness.js';
+import { ingest, searchIndex } from '../src/span-index.js';
+import { DatabaseSync } from 'node:sqlite';
 
 // 锁测试要快：默认等待 35s，这里压到 300ms（withIndexLock 每次调用时读取）。
 process.env.DSH_X_MEMORY_LOCK_WAIT_MS = '300';
@@ -1387,7 +1391,7 @@ await t.test('F-3 个人信息笔记：标记敏感、检索不露号码、显�
   assert.doesNotMatch(found, /13812345678/, '检索不应出现号码：' + found);
   const read = await callTool(tools1, 'memory_read', { id });
   assert.match(read, /13812345678/, '显式读取应能看到正文：' + read);
-  assert.match(read, /敏感（凭据或个人信息）/, '读取应说明为什么隐藏：' + read);
+  assert.match(read, /标记为敏感（手机号）/, '读取应说明为什么隐藏：' + read);
 });
 
 await t.test('F-3 图谱个人信息：入库标敏感、注入与联想都不带出去', async () => {
@@ -1423,6 +1427,194 @@ await t.test('F-1 brief 显示可读项目名，不再只有哈希 scope', async
   assert.match(out, /当前项目：medical-bid/, '应显示目录名：' + out.slice(0, 400));
   assert.match(out, /project:[0-9a-f]+/, '内部 scope 仍应可查：' + out.slice(0, 400));
 });
+await t.test('M-1/M-2 PII：分隔号码、单字姓名与四类误报', async () => {
+  const hits = [
+    '138 1234 5678',
+    '138-1234-5678',
+    '138—1234·5678',
+    '110101-19900307-651X',
+    '11010519491231002X',
+    '11010519491231002x',
+    '患者：王',
+    '患者：欧阳明月',
+  ];
+  for (const text of hits) assert.ok(detectPii(text), '应命中：' + text);
+  assert.equal(detectPii('患者：无'), null, '患者：无 不是姓名');
+  assert.equal(detectPii('患者：不详'), null, '患者：不详 不是姓名');
+  const misses = [
+    'SN123456010112345',
+    '金额 123456199001123456 元',
+    '设备编号 110105199003071234',
+    '版本 11010519900307123',
+  ];
+  for (const text of misses) assert.equal(detectPii(text), null, '不该误标：' + text);
+  const original = '患者：张伟，手机号 138 1234 5678';
+  assert.equal(detectPii(original)?.kind, 'phone');
+  assert.equal(original, '患者：张伟，手机号 138 1234 5678', '识别不能改原文');
+  assert.deepEqual(piiKinds(original).sort(), ['patient', 'phone'], '两类都应列出');
+});
+
+await t.test('S-1 span 层：手机号入库即标记，旧 span 查询时遮蔽', async () => {
+  const store = new Store(':memory:');
+  try {
+    const legacyScope = 'project:span-legacy';
+    store.putSpans(legacyScope, 's-old', [{
+      seq: 1, kind: 'user/message', text: '旧日志：手机号 13812345678', hash: 'h-old', sensitive: 0, sensitiveReason: null,
+    }]);
+    const legacy = searchIndex(store, legacyScope, '手机号', { limit: 3 });
+    assert.ok(legacy.spans.length > 0, '旧 span 不该被丢掉：' + JSON.stringify(legacy));
+    const legacyText = JSON.stringify(legacy.spans);
+    assert.doesNotMatch(legacyText, /13812345678/, '旧 span 查询时也要遮蔽：' + legacyText);
+    assert.match(legacyText, /已隐藏/, '遮蔽要说明原因：' + legacyText);
+
+    const scope = 'project:span-ingest';
+    const session = {
+      id: 's-ingest', seq: 2,
+      eventAt: (seq) => seq === 1 ? { type: 'user/message', data: { message: { content: [{ type: 'text', text: '患者：张伟，手机号 13812345678' }] } } } : null,
+    };
+    const res = ingest(store, scope, session);
+    assert.equal(res.added, 1, '应写入一条 span');
+    const rows = store.findSpans(scope, '13812345678', 5);
+    assert.equal(rows.length, 1, 'span 应能按原文找到');
+    assert.equal(rows[0].sensitive, 1, '入库时就该标敏感');
+    assert.equal(rows[0].sensitive_reason, '手机号', '要记住类别');
+    const found = searchIndex(store, scope, '患者', { limit: 3 });
+    assert.ok(found.spans.length > 0, '检索应仍返回片段：' + JSON.stringify(found));
+    const text = JSON.stringify(found.spans);
+    assert.doesNotMatch(text, /13812345678/, '检索不应带出号码：' + text);
+    assert.match(text, /含手机号，已隐藏/, '遮蔽文本应点名类别：' + text);
+  } finally { store.close(); }
+});
+
+await t.test('S-1 source=graph 只读图谱，不写 span', async () => {
+  const world = makeCtx();
+  world.ctx.get = (key) => key === 'workingDirectory' ? { get: () => home.dir } : undefined;
+  world.ctx.systemPrompt.context = () => ({ dispose() {} });
+  world.ctx.commands = { register: () => ({ dispose() {} }) };
+  apply(world.ctx, { memory: { enabled: true }, enabled: false, database: ':memory:' });
+  const agent = { session: {
+    id: 's-span-graph', header: { cwd: home.dir }, seq: 2,
+    eventAt: (seq) => seq === 1 ? { type: 'user/message', data: { message: { content: [{ type: 'text', text: '患者：张伟，手机号 13812345678' }] } } } : null,
+  } };
+  const out = JSON.parse(await callTool(world.tools, 'soul_recall', { query: '患者', source: 'graph' }, { agent }));
+  assert.equal(out.spans.length, 0, 'source=graph 不该返回原文：' + JSON.stringify(out));
+  assert.equal(out.coverage.spans, 0, 'source=graph 不该写 span：' + JSON.stringify(out.coverage));
+});
+
+await t.test('T-1 四出口：注入、命中、联想、统计与原文都不带号码', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:pii-exits';
+    store.recordNodes(scope, {
+      nodes: [
+        { id: 'x-normal', kind: 'constraint', claim: '必须用 pnpm 安装依赖' },
+        { id: 'x-pii', kind: 'observation', claim: '患者：张伟，手机号 13812345678' },
+      ],
+      edges: [{ src: 'x-normal', dst: 'x-pii', rel: 'related', w: 1 }],
+    });
+    assert.equal(store.nodeRow('x-pii').sensitive, true);
+    assert.match(store.nodeRow('x-pii').sensitive_reason, /手机号/, '节点应记住类别');
+    const card = projectionText(store, scope, 600);
+    assert.doesNotMatch(card, /13812345678|张伟/, '注入泄漏：' + card);
+    const hits = recall(store, scope, 'pnpm', { limit: 5 });
+    assert.doesNotMatch(JSON.stringify(hits), /13812345678|张伟/, '命中泄漏：' + JSON.stringify(hits));
+    const around = neighbourhood(store, scope, 'x-normal');
+    assert.doesNotMatch(JSON.stringify(around), /13812345678|张伟/, '联想泄漏：' + JSON.stringify(around));
+    assert.match(JSON.stringify(around), /敏感内容已隐藏/, '联想要说明已隐藏');
+    const stats = store.graphStats(scope);
+    assert.doesNotMatch(JSON.stringify(stats), /13812345678|张伟/, '统计泄漏：' + JSON.stringify(stats));
+    assert.ok(stats.hubs.length >= 2, '敏感节点仍应参与度数统计：' + JSON.stringify(stats.hubs));
+    assert.ok(stats.hubs.every((h) => h.degree >= 1), '度数不能因为遮蔽被清零');
+  } finally { store.close(); }
+});
+
+await t.test('M-3 撤销：笔记与图谱节点清位后重新进入注入', async () => {
+  const phone = '13900001111';
+  const saved = await callTool(tools1, 'memory_write', { title: '撤销测试', content: '联系人手机号 ' + phone, force: true });
+  assert.match(saved, /已标记为敏感/, '写入应提示敏感：' + saved);
+  const id = String(saved).match(/\[([^\]]+)\]/)?.[1];
+  assert.ok(id, '没拿到笔记 id：' + saved);
+  const listed = await callTool(tools1, 'memory_sensitive', { action: 'list' });
+  assert.match(listed, new RegExp(id), '清单应列出这条：' + listed);
+  assert.doesNotMatch(listed, new RegExp(phone), '清单不该露正文：' + listed);
+  const revoked = await callTool(tools1, 'memory_sensitive', { action: 'unsensitive', id });
+  assert.match(revoked, /已撤销/, '应撤销成功：' + revoked);
+  const index = JSON.parse(await readFile(indexPath, 'utf8'));
+  const note = (index.notes ?? []).find((n) => n.id === id);
+  assert.ok(note && !note.sensitive, '索引里的敏感位应清掉：' + JSON.stringify(note));
+  const read = await callTool(tools1, 'memory_read', { id });
+  assert.match(read, new RegExp(phone), '撤销后正文仍可读：' + read);
+  assert.doesNotMatch(read, /标记为敏感/, '撤销后不该再提示敏感：' + read);
+  const listed2 = await callTool(tools1, 'memory_sensitive', { action: 'list' });
+  assert.doesNotMatch(listed2, new RegExp(id), '撤销后不该再出现在清单：' + listed2);
+
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:revoke-node';
+    store.recordNodes(scope, { nodes: [{ id: 'n-revoke', kind: 'constraint', claim: '电话 ' + phone }] });
+    assert.equal(store.nodeRow('n-revoke').sensitive, true);
+    assert.doesNotMatch(projectionText(store, scope, 300), new RegExp(phone), '撤销前不该进注入');
+    assert.equal(store.clearNodeSensitive(scope, 'n-revoke'), 1, '应清掉一位');
+    const row = store.nodeRow('n-revoke');
+    assert.equal(row.sensitive, false);
+    assert.equal(row.sensitive_reason, null);
+    assert.match(projectionText(store, scope, 300), new RegExp(phone), '撤销后应重新进入注入');
+  } finally { store.close(); }
+});
+
+await t.test('M-2/M-4 升级：先备份、只补列、不再自动标敏感', async () => {
+  const db8 = join(memoryDir, 'schema8-test.sqlite');
+  const s8 = new Store(db8, { maxNodes: 2000 });
+  const devices = Array.from({ length: 1000 }, (_, i) => ({
+    id: 'dev-' + i, kind: 'resource', claim: '设备编号 11010519900307' + String(1000 + i).slice(-4),
+  }));
+  s8.recordNodes('project:mig8', { nodes: [
+    ...devices,
+    { id: 'm-device', kind: 'resource', claim: '设备编号 110105199003071234' },
+    { id: 'm-phone', kind: 'observation', claim: '手机号 13812345678' },
+  ] });
+  s8.close();
+  const raw = new DatabaseSync(db8);
+  raw.exec('ALTER TABLE node DROP COLUMN sensitive_reason');
+  raw.exec('ALTER TABLE node DROP COLUMN sensitive');
+  raw.exec('ALTER TABLE span DROP COLUMN sensitive_reason');
+  raw.exec('ALTER TABLE span DROP COLUMN sensitive');
+  raw.exec('PRAGMA user_version=8');
+  const count = raw.prepare('SELECT COUNT(*) AS c FROM node').get().c;
+  raw.close();
+  const upgraded = new Store(db8);
+  try {
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 10, '应升到 10');
+    assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node').get().c, count, '条数不能变');
+    assert.equal(upgraded.nodeRow('m-device').sensitive, false, '迁移不该自动把设备编号标成敏感');
+    assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node WHERE sensitive=1').get().c, 0, '1000 条设备编号不该被回填成敏感');
+  } finally { upgraded.close(); }
+  const backups = await readdir(join(memoryDir, 'backups'));
+  assert.ok(backups.some((n) => /^schema8-/.test(n)), '升级前应留备份：' + backups.join(','));
+
+  const db9 = join(memoryDir, 'schema9-test.sqlite');
+  const s9 = new Store(db9);
+  s9.recordNodes('project:mig9', { nodes: [{ id: 'm9', kind: 'observation', claim: '手机号 13812345678' }] });
+  s9.close();
+  const raw9 = new DatabaseSync(db9);
+  raw9.exec('UPDATE node SET sensitive_reason=NULL');
+  raw9.exec('PRAGMA user_version=9');
+  raw9.close();
+  const s9b = new Store(db9);
+  try {
+    assert.equal(s9b.nodeRow('m9').sensitive, true, '0.4.20 已标的位要保留');
+    assert.match(s9b.nodeRow('m9').sensitive_reason, /历史标记/, '旧标记要能复核');
+  } finally { s9b.close(); }
+  const backups9 = await readdir(join(memoryDir, 'backups'));
+  assert.ok(backups9.some((n) => /^schema9-/.test(n)), 'schema 9 升级前也要备份');
+});
+
+await t.test('L-1 过期提示遇到非法时间不抛异常', async () => {
+  assert.equal(staleSuffix(-1e16, { days: 90 }), '', '非法时间应返回空串');
+  assert.equal(staleSuffix(0, { days: 90 }), '', '0 应返回空串');
+  assert.match(staleSuffix(Date.now() - 100 * 86400000, { days: 90 }), /可能已过期/);
+});
+
 const result = t.finish();
 await home.cleanup();
 if (result.fail === 0) console.log('核心记忆自检通过。');
