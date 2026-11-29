@@ -258,6 +258,7 @@ export function expandRange(session, from, to, { limit = 2000, maxEvents = 200, 
   let hitBytes = false
   let clipped = false
   let clipSkip = 0
+  let hiddenEvents = 0
   let pendingSkip = skipBytes
   // <private> 可能跨事件：用一个有状态的剥除器，不能每条事件各剥一次。
   const privateStripper = createPrivateStripper()
@@ -278,6 +279,7 @@ export function expandRange(session, from, to, { limit = 2000, maxEvents = 200, 
     let eventSkip = 0
     // 只有这条事件真的被裁剪时才需要把它的 skip 计入游标；跳空的事件不贡献字节。
     if (pendingSkip > 0) { eventSkip = pendingSkip; body = skipBytesSafe(text, pendingSkip); pendingSkip = 0 }
+    if (safe.hidden) hiddenEvents += 1
     if (!body) { last = seq; continue }
     const size = Buffer.byteLength(body) + (parts.length ? 1 : 0)
     // 预算按字节算：对外承诺的是“不超过 2KB”，不能再按字符截。
@@ -326,6 +328,7 @@ export function expandRange(session, from, to, { limit = 2000, maxEvents = 200, 
   // 越界与截断分开表述：越界说清「按上界读取」，截断才提示预算/续读。
   const noteParts = []
   if (outOfRange) noteParts.push('请求区间超出 seq 上界，已按上界 ' + MAX_SEQ + ' 读取')
+  if (hiddenEvents > 0) noteParts.push(hiddenEvents + ' 条事件含私密或凭据，已隐藏')
   if (events === 0) {
     // 零事件分两种：预算真的装不下一个字符（该劝提高 limit），还是区间内本来就没有事件（劝了也没用）。
     if (hitBytes || clipped) noteParts.push('预算不足一个字符，请提高 limit（≥4）后重试')
@@ -341,6 +344,7 @@ export function expandRange(session, from, to, { limit = 2000, maxEvents = 200, 
     text,
     events,
     truncated,
+    ...(hiddenEvents ? { hidden: hiddenEvents } : {}),
     ...(resume ? { resume } : {}),
     ...(noteParts.length ? { note: noteParts.join('；') + '。' } : {}),
   }

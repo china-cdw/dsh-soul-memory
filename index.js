@@ -585,7 +585,7 @@ export function apply(ctx, input = {}) {
     return state
   }
   // 先查预算再执行；错误对象直接作为工具结果，避免无效查询也扣次数。
-  const lookupBudget = (state, { progress = true } = {}) => {
+  const lookupBudget = (state, { progress = true, minBytes = 0 } = {}) => {
     if (state.calls >= MAX_LOOKUPS_PER_TURN) {
       return { error: 'retrieval_budget_exhausted', used: state.calls, limit: MAX_LOOKUPS_PER_TURN,
         note: '本轮的检索次数已用完。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
@@ -597,6 +597,11 @@ export function apply(ctx, input = {}) {
     if (progress && state.misses >= 2) {
       return { error: 'retrieval_no_progress', used: state.calls, limit: MAX_LOOKUPS_PER_TURN,
         note: '连续两次检索都没有命中；不要继续换词重搜，用现有信息作答并说明缺口。\n[err:E_BUDGET]' }
+    }
+    const remaining = MAX_LOOKUP_BYTES - state.bytes
+    if (remaining < minBytes) {
+      return { error: 'retrieval_bytes_exhausted', used: state.bytes, limit: MAX_LOOKUP_BYTES,
+        note: `本轮检索字节只剩 ${remaining} 字节，不够一次检索（至少 ${minBytes} 字节）。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]` }
     }
     state.calls += 1
     return null
@@ -979,7 +984,7 @@ export function apply(ctx, input = {}) {
           else if (definition.name === 'soul_grep') {
             const sid = String(session.id)
             const state = lookupState(sid)
-            const budget = lookupBudget(state)
+            const budget = lookupBudget(state, { minBytes: 500 })
             if (budget) value = budget
             else {
               const target = String(args.scope || 'project')
@@ -1023,7 +1028,7 @@ export function apply(ctx, input = {}) {
           else if (definition.name === 'soul_recall' || definition.name === 'soul_expand') {
             const sid = String(session.id)
             const state = lookupState(sid)
-            const budget = lookupBudget(state, { progress: definition.name !== 'soul_expand' })
+            const budget = lookupBudget(state, { progress: definition.name !== 'soul_expand', minBytes: definition.name === 'soul_expand' ? 200 : 1200 })
             if (budget) value = budget
             else {
               if (definition.name === 'soul_expand') {
@@ -1068,7 +1073,7 @@ export function apply(ctx, input = {}) {
                     limit: Math.max(1, Math.min(5, Number(args.k) || 3)),
                     currentSession: sid,
                     externalOnly: wanted === 'external',
-                    maxBytes: Math.max(400, Math.min(4000, MAX_LOOKUP_BYTES - state.bytes - 1000)),
+                    maxBytes: Math.min(4000, MAX_LOOKUP_BYTES - state.bytes - 600),
                   })
                   searched = found.searched
                   // The quote layer is the most literal evidence there is; say so, since it

@@ -40,6 +40,9 @@ const phrase = term => `"${String(term).replace(CJK, ch => ` ${ch} `).replaceAll
  * 这类查询 FTS 分词后会被拆散，必须同时走 LIKE；只靠 BM25 会把精确行排到后面。
  */
 const LITERAL_HINT = /[\/\\_.:@]|\d{2,}|\b[A-Z][A-Z0-9_]{2,}\b/
+// 字面量落点用转义后的正则再算一次：toLowerCase() 对个别字符会改变长度，
+// 用小写串的 index 去切原文会让 offset 和片段错位。
+const escapeRe = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 export function looksLiteral(query) {
   return LITERAL_HINT.test(String(query ?? '').trim())
 }
@@ -285,7 +288,8 @@ export function grepSpans(store, scope, query, {
           if (!match) snippet = '〔命中位于私密段，已隐藏〕'
           else { at = match.index; span = Math.max(1, match[0].length) }
         } else {
-          at = safe.text.toLowerCase().indexOf(lowered)
+          const literalHit = new RegExp(escapeRe(rawQuery), 'i').exec(safe.text)
+          at = literalHit ? literalHit.index : -1
           if (at < 0) snippet = '〔命中位于私密段，已隐藏〕'
         }
         if (!snippet) {

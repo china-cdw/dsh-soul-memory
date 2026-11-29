@@ -22,14 +22,16 @@ export function egressText(text, { strip = null, pii = true } = {}) {
   if (!raw) return { text: '', hidden: false, reason: null };
 
   let value = raw;
+  let stripped = false;
   if (typeof strip === 'function') {
     const cut = strip(raw);
-    if (cut && typeof cut.text === 'string') value = cut.text;
+    if (cut && typeof cut.text === 'string') { value = cut.text; stripped = Number(cut.removed) > 0; }
   } else {
     const cut = stripPrivate(raw);
     value = cut && typeof cut.text === 'string' ? cut.text : raw;
+    stripped = Boolean(cut && Number(cut.removed) > 0);
   }
-  if (!value) return { text: '', hidden: false, reason: null };
+  if (!value) return { text: '', hidden: stripped, reason: stripped ? '私密' : null };
 
   let hidden = false;
   let reason = null;

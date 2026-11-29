@@ -1784,6 +1784,31 @@ await t.test('R-9 工具预算：字节用尽后不再执行', async () => {
   assert.ok(results[failedAt].used >= 2000, '应报出已用字节：' + JSON.stringify(results[failedAt]));
 });
 
+await t.test('R-10 工具预算：召回字节不足时提前拒绝且不扣次数', async () => {
+  const world = makeCtx();
+  world.ctx.get = (key) => key === 'workingDirectory' ? { get: () => home.dir } : undefined;
+  world.ctx.systemPrompt.context = () => ({ dispose() {} });
+  world.ctx.commands = { register: () => ({ dispose() {} }) };
+  apply(world.ctx, { memory: { enabled: true, retrievalCalls: 2, retrievalBytes: 2500 }, enabled: false, database: ':memory:' });
+  const event = (text) => ({ type: 'user/message', data: { message: { content: [{ type: 'text', text }] } } });
+  const agent = { session: { id: 's-bytes-recall', header: { cwd: home.dir }, seq: 1, eventAt: (seq) => seq === 1 ? event('b'.repeat(1600)) : null } };
+  const first = JSON.parse(await callTool(world.tools, 'soul_expand', { from: 1, to: 1, limit: 2000 }, { agent }));
+  assert.equal(typeof first.text, 'string', '第一次展开应正常：' + JSON.stringify(first));
+  const low1 = JSON.parse(await callTool(world.tools, 'soul_recall', { query: '路径 E:/repo/a.js' }, { agent }));
+  assert.equal(low1.error, 'retrieval_bytes_exhausted', '字节不足应提前拒绝：' + JSON.stringify(low1));
+  const low2 = JSON.parse(await callTool(world.tools, 'soul_recall', { query: '路径 E:/repo/a.js' }, { agent }));
+  assert.equal(low2.error, 'retrieval_bytes_exhausted', '拒绝不应消耗次数：' + JSON.stringify(low2));
+});
+
+await t.test('R-11 展开：整条被私密遮掉时报告 hidden', async () => {
+  const event = (text) => ({ type: 'user/message', data: { message: { content: [{ type: 'text', text }] } } });
+  const session = { id: 's-hidden-expand', eventAt: (seq) => seq === 1 ? event('<private>秘密甲') : seq === 2 ? event('<private>秘密乙') : null };
+  const out = expandRange(session, 1, 2, { limit: 2000 });
+  assert.equal(out.text, '', '整条隐藏不应回放内容：' + JSON.stringify(out));
+  assert.equal(out.hidden, 2, '应报告隐藏了两条：' + JSON.stringify(out));
+  assert.match(out.note || '', /2 条事件含私密或凭据/, '应说明隐藏原因：' + JSON.stringify(out));
+});
+
 await t.test('M-3 撤销：笔记与图谱节点清位后重新进入注入', async () => {
   const phone = '13900001111';
   const saved = await callTool(tools1, 'memory_write', { title: '撤销测试', content: '联系人手机号 ' + phone, force: true });
