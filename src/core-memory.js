@@ -40,6 +40,8 @@ import { abandonQuestion, closeQuestion, listQuestions, openQuestion, questionLi
 import { checklistSummary, initChecklist, setChecklistItem } from './checklists.js';
 import { EVIDENCE_PRIORITIES, evidenceBrief, evidenceLines, normalizeEvidenceList } from './evidence.js';
 import { noteIsSensitive } from './note-sensitivity.js';
+import { confirmReview, reviewedIds } from './sensitive-review.js';
+import { addAlias, expandAliases, readAliases, removeAlias } from './memory/aliases.js';
 import { registerCodingRules } from './coding.js';
 import { readUiSettings, uiSettingsPath } from './ui-settings.js';
 import { MODE_LABELS, SESSION_MODES, modeOf, setMode } from './session-modes.js';
@@ -884,7 +886,7 @@ async function writeNote(args, exec = null) {
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
-async function searchNotes(args, graphSearch, agent, bridge) {
+async function searchNotes(args, graphSearch, agent, bridge, aliasesEnabled = false) {
   const query = typeof args.query === 'string' ? args.query.trim() : '';
   if (!query) return failMessage('E_ARG', '搜索失败：query 不能为空。');
   const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(Math.floor(args.limit), 30) : 8;
@@ -893,20 +895,24 @@ async function searchNotes(args, graphSearch, agent, bridge) {
     const now = Date.now();
     const scored = [];
     // 检索准入：查询至少两个词时，只命中一个词的条目算低相关，折叠而不丢弃。
-    const qTokens = [...new Set(tokensOf(query.toLowerCase()))];
-    const needTokens = Math.min(2, qTokens.length);
+    const expanded = aliasesEnabled ? await expandAliases(query) : { terms: [], hits: [] };
+    const aliasTokens = expanded.terms.flatMap((term) => tokensOf(String(term).toLowerCase()));
+    const qTokens = [...new Set([...tokensOf(query.toLowerCase()), ...aliasTokens])];
+    const needTokens = Math.min(2, tokensOf(query.toLowerCase()).length);
+    const searchQuery = expanded.terms.length ? query + ' ' + expanded.terms.join(' ') : query;
     let folded = 0;
     // 正文走缓存：同一次搜索里每条笔记只读一次盘，重复搜索直接命中内存。
     for (const note of notes) {
       const cached = await readNoteCached(note.id);
       const bodyText = cached.body;
       const sensitive = noteIsSensitive(note, cached.meta);
-      const score = scoreNote(note, query, bodyText, now);
+      const score = scoreNote(note, searchQuery, bodyText, now);
       if (score <= 0) continue;
       const lower = ((note.title || '') + ' ' + (note.tags || []).join(' ') + ' ' + bodyText).toLowerCase();
       let matched = 0;
       for (const t of qTokens) if (lower.indexOf(t) >= 0) matched++;
-      if (matched >= needTokens || score >= 3) scored.push({ note, score, bodyText, sensitive });
+      const aliasMatched = aliasTokens.some((t) => lower.indexOf(t) >= 0);
+      if (matched >= needTokens || score >= 3) scored.push({ note, score, bodyText, sensitive, alias: aliasMatched });
       else folded++;
     }
     scored.sort((a, b) => b.score - a.score);
@@ -915,7 +921,7 @@ async function searchNotes(args, graphSearch, agent, bridge) {
     const graphHits = [];
     if (graphSearch && agent) {
       try {
-        const hits = await graphSearch(agent, query);
+        const hits = await graphSearch(agent, query, expanded.terms);
         if (Array.isArray(hits)) graphHits.push(...hits.slice(0, 6));
       } catch { /* 图谱不可用不影响归档检索 */ }
     }
@@ -925,8 +931,9 @@ async function searchNotes(args, graphSearch, agent, bridge) {
       const shown = scored.slice(0, limit);
       const lines = shown.map((hit) => {
         const flags = (hit.note.supersededBy ? '（已被 [' + hit.note.supersededBy + '] 取代）' : '') +
-          (hit.sensitive ? '（敏感内容已隐藏）' : '');
-        const body = hit.sensitive ? '（正文含敏感信息（凭据或个人信息），已隐藏；确需查看用 memory_read ' + hit.note.id + '）' : makeSnippet(hit.bodyText, query);
+          (hit.sensitive ? '（敏感内容已隐藏）' : '') +
+          (hit.alias ? '（别名命中）' : '');
+        const body = hit.sensitive ? '（正文含敏感信息（凭据或个人信息），已隐藏；确需查看用 memory_read ' + hit.note.id + '）' : makeSnippet(hit.bodyText, searchQuery);
         const evidence = evidenceBrief(hit.note.evidence, { sensitive: hit.sensitive });
         return '[' + hit.note.id + '] ' + hit.note.title + '（' + (hit.note.created || '').slice(0, 10) + '）' + flags + '\n  ' +
           body + (evidence ? '\n  证据：' + evidence : '') + '\n  读取：memory_read ' + hit.note.id;
@@ -939,7 +946,8 @@ async function searchNotes(args, graphSearch, agent, bridge) {
     if (graphHits.length) {
       const lines = graphHits.map((h) => {
         const stale = h.superseded ? '（已被后续结论取代）' : '';
-        return '- [' + (h.kind || 'node') + '] ' + String(h.claim || '').slice(0, 200) + stale;
+        const alias = h.alias ? '（别名命中）' : '';
+        return '- [' + (h.kind || 'node') + '] ' + String(h.claim || '').slice(0, 200) + stale + alias;
       });
       sections.push('【会话图谱】' + graphHits.length + ' 条相关节点（soul 图谱；需要原文用 soul_recall 或 soul_expand 展开）：\n' + lines.join('\n'));
     }
@@ -1117,7 +1125,7 @@ async function unsensitiveNote(ref) {
 }
 
 /** list / unsensitive：只给标题与类别，正文永远不出现在这个工具的回复里。 */
-async function sensitiveTool(args, exec, { sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null } = {}) {
+async function sensitiveTool(args, exec, { sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, auditReview = null } = {}) {
   const action = String(args.action || '');
   try {
     if (action === 'list') {
@@ -1137,6 +1145,47 @@ async function sensitiveTool(args, exec, { sensitiveNodes = null, unsensitiveNod
           '- [' + n.id + '] ' + (n.kind || 'node') + '（' + (n.reason || '个人信息') + '）').join('\n'));
       }
       return parts.join('\n\n') + '\n\n用 action=unsensitive 加 id 撤销一条；撤销后它会重新进入注入与检索。';
+    }
+    if (action === 'pending' || action === 'confirm') {
+      const session = exec?.agent?.session;
+      if (!session) return failMessage('E_ARG', '复核队列按项目隔离，需要在会话里用。');
+      const scope = projectScope(session);
+      let nodes = [];
+      if (sensitiveNodes) {
+        try { nodes = (await sensitiveNodes(exec?.agent ?? null)) || []; } catch { nodes = []; }
+      }
+      const needsReview = (reason) => String(reason || '').includes('请复核');
+      const done = await reviewedIds(scope);
+      const notes = [];
+      for (const n of await loadIndex()) {
+        if (!n || n.missing || done.has(n.id) || (n.scope && n.scope !== scope)) continue;
+        const cached = await readNoteCached(n.id);
+        if (!noteIsSensitive(n, cached.meta)) continue;
+        const reason = n.sensitiveReason || cached.meta.sensitiveReason || '';
+        if (!needsReview(reason)) continue;
+        notes.push({ ...n, sensitiveReason: reason });
+      }
+      const pendingNodes = nodes.filter((n) => needsReview(n.reason) && !done.has(n.id));
+      const targets = [
+        ...notes.map((n) => ({ id: n.id, kind: 'note', label: n.title, reason: n.sensitiveReason || '' })),
+        ...pendingNodes.map((n) => ({ id: n.id, kind: 'node', label: n.kind || 'node', reason: n.reason || '' })),
+      ];
+      if (action === 'pending') {
+        if (!targets.length) return '没有待复核的敏感标记。';
+        return '待复核敏感 ' + targets.length + ' 条（只列标题与原因，正文不显示）：\n' + targets.slice(0, 20).map((item) =>
+          '- [' + item.id + '] ' + item.label + '（' + item.kind + '，' + item.reason + '）').join('\n') +
+          '\n确认保留用 memory_sensitive action=confirm id=<id>；撤销标记用 action=unsensitive id=<id>。';
+      }
+      const ref = String(args.id || '').trim();
+      if (!ref) return failMessage('E_ARG', 'confirm 需要提供 id，先用 action=pending 查看。');
+      const target = targets.find((item) => item.id === ref);
+      if (!target) return failMessage('E_NOT_FOUND', '待复核队列里没有 [' + ref + ']；可能已确认或已撤销。');
+      await confirmReview(scope, target);
+      if (auditReview) {
+        try { await auditReview(exec?.agent ?? null, { id: target.id, kind: target.kind, reason: target.reason }); }
+        catch { /* 审计失败不影响确认结果 */ }
+      }
+      return '已确认保留 [' + target.id + '] 的敏感标记（' + target.kind + '）；它仍在敏感队列外，不会重新进入注入。';
     }
     if (action === 'unsensitive') {
       const ref = String(args.id || '').trim();
@@ -1159,7 +1208,7 @@ async function sensitiveTool(args, exec, { sensitiveNodes = null, unsensitiveNod
       }
       return failMessage('E_NOT_FOUND', '没有找到带敏感标记的笔记或图谱节点「' + ref + '」。');
     }
-    return failMessage('E_ARG', 'action 只能是 list / unsensitive。');
+    return failMessage('E_ARG', 'action 只能是 list / pending / confirm / unsensitive。');
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
@@ -1805,7 +1854,124 @@ async function checklistTool(args = {}, exec = null) {
     return (action === 'check' ? '已核 ' : '已取消 ') + '[' + id + ']（' + spec.done + '/' + spec.total + '）';
   } catch (e) { return failMessage('E_ARG', '交付规格清单操作失败：' + errText(e)); }
 }
-export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, reviewSummary = null, questions = true, checklists = true, core = true } = {}) {
+/**
+ * 项目交接卡：显式工具，一次给出「做到哪 / 还差什么」。
+ * 只返回标题、计数与摘要，不返回正文；不进每轮系统提示。
+ */
+async function handoffTool(args = {}, exec = null, { questions = false, checklists = false, reviewSummary = null } = {}) {
+  const session = exec?.agent?.session;
+  if (!session) return failMessage('E_ARG', '拿不到当前会话，交接卡需要在会话里用。');
+  const scope = projectScope(session);
+  const lines = ['项目交接卡（' + (session?.header?.cwd ? projectName(session.header.cwd) : '当前会话') + ' · ' + scope + '）'];
+  const degraded = [];
+  const why = (e) => String(e && e.message ? e.message : e || '不可用').slice(0, 60);
+
+  try {
+    // 新版笔记带 scope，只列本项目；老笔记没有 scope，按全局历史结论保留。
+    const pick = (await loadIndex()).filter((n) => n && !n.missing && (!n.scope || n.scope === scope));
+    const stamp = (n) => {
+      const raw = n.updated || n.created || '';
+      const num = typeof raw === 'number' ? raw : Date.parse(raw);
+      return Number.isFinite(num) ? num : 0;
+    };
+    pick.sort((a, b) => stamp(b) - stamp(a) || String(b.id).localeCompare(String(a.id)));
+    const notes = pick.slice(0, 3);
+    if (notes.length) {
+      const sensitiveOf = new Map();
+      for (const n of notes) sensitiveOf.set(n.id, noteIsSensitive(n, (await readNoteCached(n.id)).meta));
+      lines.push('- 最近结论：');
+      for (const n of notes) lines.push('  - [' + n.id + '] ' + String(n.title || n.id).slice(0, 100) + (sensitiveOf.get(n.id) ? '（敏感）' : ''));
+    }
+  } catch (e) { degraded.push('归档索引 ' + why(e)); }
+
+  try {
+    const raw = readFileLoose(corePath());
+    const sections = raw === null ? [] : parseCoreSections(raw).sections;
+    if (sections.length) {
+      lines.push('- 核心分节（末尾 3 个）：' + sections.slice(-3).map((s) => s.title).join(' / '));
+    }
+  } catch (e) { degraded.push('核心记忆 ' + why(e)); }
+
+  if (questions) {
+    try {
+      const open = await listQuestions(scope, { limit: 1000 });
+      if (open.length) {
+        let oldest = Infinity;
+        for (const item of open) {
+          const at = Date.parse(item.lastTouch);
+          if (Number.isFinite(at) && at < oldest) oldest = at;
+        }
+        const idle = Number.isFinite(oldest) ? Math.max(0, Math.floor((Date.now() - oldest) / 86400000)) : 0;
+        lines.push('- 未闭合问题：' + open.length + ' 条' + (idle ? '（最久 ' + idle + ' 天没动；用 memory_question list 看）' : ''));
+      }
+    } catch (e) { degraded.push('问题账本 ' + why(e)); }
+  }
+
+  if (reviewSummary) {
+    try {
+      const review = await reviewSummary(exec?.agent ?? null);
+      if (review && review.count > 0) {
+        const at = Number(review.earliest);
+        const date = at > 0 && at < 8.64e15 ? new Date(at).toISOString().slice(0, 10) : '';
+        lines.push('- 待复核约束：' + review.count + ' 条' + (date ? '（最早记录于 ' + date + '）' : ''));
+      }
+    } catch (e) { degraded.push('复核清单 ' + why(e)); }
+  }
+
+  if (checklists) {
+    try {
+      const spec = await checklistSummary(scope);
+      if (spec.total) {
+        lines.push('- 交付规格：' + spec.done + '/' + spec.total + ' 已核' +
+          (spec.done < spec.total ? '（用 memory_checklist list 看未核项）' : ''));
+      }
+    } catch (e) { degraded.push('交付规格清单 ' + why(e)); }
+  }
+
+  if (degraded.length) lines.push('- 读取不完整：' + degraded.join('；'));
+  return lines.join('\n');
+}
+
+async function aliasesTool(args = {}) {
+  const action = String(args.action || 'list');
+  try {
+    if (action === 'list') {
+      const groups = await readAliases();
+      if (!groups.length) return '别名表为空。用 memory_aliases action=add canonical=<规范词> aliases=<别名，逗号分隔> 添加。';
+      return '别名表（' + groups.length + ' 组）：\n' + groups.map((g) => '- ' + g.canonical + ' ← ' + g.aliases.join('、')).join('\n') +
+        '\n别名只用于一层检索扩展；命中会标注「别名命中」，不算原文证据。';
+    }
+    if (action === 'add') {
+      const canonical = String(args.canonical || '').trim();
+      const aliases = args.aliases;
+      if (!canonical) return failMessage('E_ARG', 'add 需要 canonical。');
+      if (!aliases) return failMessage('E_ARG', 'add 需要 aliases（字符串或数组）。');
+      const groups = await addAlias(canonical, aliases);
+      return '已保存别名组 ' + canonical + '（当前共 ' + groups.length + ' 组）。';
+    }
+    if (action === 'remove') {
+      const canonical = String(args.canonical || '').trim();
+      if (!canonical) return failMessage('E_ARG', 'remove 需要 canonical。');
+      await removeAlias(canonical);
+      return '已移除别名组 ' + canonical + '。';
+    }
+    return failMessage('E_ARG', 'action 只能是 list / add / remove。');
+  } catch (e) { return failMessage('E_ARG', '别名表操作失败：' + errText(e)); }
+}
+
+async function conflictsTool(args = {}, exec = null, { conflictProvider = null } = {}) {
+  if (!conflictProvider) return failMessage('E_UNAVAILABLE', '当前宿主没有提供图谱冲突扫描。');
+  const limit = Math.max(1, Math.min(100, Number(args.limit) || 20));
+  try {
+    const pairs = (await conflictProvider(exec?.agent ?? null, { limit })) || [];
+    if (!pairs.length) return '没有发现结构相近但数值或结论不同的活动记忆对。';
+    return '疑似冲突（只提示，不自动取代；是否取代请用 memory_write supersedes 自己决定）：\n' + pairs.map((p) =>
+      '- `' + p.a + '` ↔ `' + p.b + '`（' + p.kind + ' · ' + p.key + ' · ' + p.reason + '）').join('\n') +
+      '\n候选按确定性规则生成，可能有误报；请用 memory_read 核对后再处理。';
+  } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
+}
+
+export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, auditReview = null, conflictProvider = null, reviewSummary = null, questions = true, checklists = true, handoff = true, conflicts = true, aliases = true, core = true } = {}) {
   const bridgeCfg = bridge && typeof bridge === 'object' ? bridge : null
   dreamingCfg = { ...DREAMING_DEFAULTS, ...(dreaming && typeof dreaming === 'object' ? dreaming : {}) };
   setDreamGenerator(generate);
@@ -1912,7 +2078,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
         },
         required: ['query'],
       },
-      execute: (args, exec) => searchNotes(args, graphSearch, exec?.agent ?? null, bridgeCfg),
+      execute: (args, exec) => searchNotes(args, graphSearch, exec?.agent ?? null, bridgeCfg, aliases),
     },
     {
       name: 'memory_read',
@@ -1982,17 +2148,17 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     },
     {
       name: 'memory_sensitive',
-      description: '管理「敏感」标记：list 列出被标敏感的归档笔记与图谱节点（只给标题/类别，不露正文）；unsensitive 按 id 撤销一条，撤销后重新进入注入与检索，并写审计。用于误标或确认可以公开的记忆。',
-      notes: 'list 只读；unsensitive 改写笔记 front-matter 或图谱节点位，并写 ledger；不调用模型、不花钱。',
+      description: '管理「敏感」标记：list 列出被标敏感的归档笔记与图谱节点（只给标题/类别，不露正文）；pending 列出带「请复核」原因的条目；confirm 确认保留（只记复核账，不改标记）；unsensitive 按 id 撤销一条，撤销后重新进入注入与检索，并写审计。',
+      notes: 'list/pending 只读；confirm 追加复核账本并写审计；unsensitive 改写笔记 front-matter 或图谱节点位，并写 ledger；不调用模型、不花钱。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['list', 'unsensitive'], description: 'list=看被标记的条目；unsensitive=撤销一条' },
-          id: { type: 'string', description: 'action=unsensitive 时要撤销的笔记 id 或图谱节点 id（支持唯一前缀）' },
+          action: { type: 'string', enum: ['list', 'pending', 'confirm', 'unsensitive'], description: 'list=看被标记的条目；pending=看待复核；confirm=确认保留；unsensitive=撤销一条' },
+          id: { type: 'string', description: 'action=confirm/unsensitive 的笔记 id 或图谱节点 id（unsensitive 支持唯一前缀）' },
         },
         required: ['action'],
       },
-      execute: (args, exec) => sensitiveTool(args, exec, { sensitiveNodes, unsensitiveNode, auditSensitive }),
+      execute: (args, exec) => sensitiveTool(args, exec, { sensitiveNodes, unsensitiveNode, auditSensitive, auditReview }),
     },
     {
       name: 'memory_backup',
@@ -2198,6 +2364,39 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
         required: ['action'],
       },
       execute: (args, exec) => checklistTool(args, exec),
+    }] : []),
+    ...(handoff ? [{
+      name: 'memory_handoff',
+      description: '项目交接卡：显式调用时一次性返回当前项目的最近结论标题、核心分节、未闭合问题、待复核约束与交付规格完成度。只给标题与计数，不给正文；不进入每轮系统提示，不调用模型、不花钱。',
+      notes: '只读；按当前项目 scope 隔离；memory.handoff=false 时不注册本工具。',
+      parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+      execute: (_args, exec) => handoffTool({}, exec, { questions, checklists, reviewSummary }),
+    }] : []),
+    ...(conflicts ? [{
+      name: 'memory_conflicts',
+      description: '列出当前项目里结构相近、但数值或结论不同的活动记忆对。确定性规则，只列候选与原因，不自动取代、不删改任何记忆；是否取代由用户核对后决定。不进入每轮系统提示，不调用模型、不花钱。',
+      notes: '只读；输出只有 id、类别、结构键与冲突规则名，不含正文；memory.conflicts=false 时不注册本工具。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: { limit: { type: 'integer', description: '最多列几对，默认 20，上限 100' } },
+        required: [],
+      },
+      execute: (args, exec) => conflictsTool(args, exec, { conflictProvider }),
+    }] : []),
+    ...(aliases ? [{
+      name: 'memory_aliases',
+      description: '维护领域别名表（术语/型号/厂商/英文名/俗称）：list 查看，add 增加一组，remove 删除一组。检索时只做一层扩展并标注「别名命中」，不参与证据等级判定；别名表损坏时自动回落空表。',
+      notes: '写入 <DSH home>/memory/ALIASES.json；memory.aliases=false 时不注册本工具，检索行为与关闭时一致。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list/add/remove' },
+          canonical: { type: 'string', description: 'add/remove：规范词' },
+          aliases: { type: 'string', description: 'add：逗号分隔的别名，如 patient monitor,ePM10M,监护仪' },
+        },
+        required: ['action'],
+      },
+      execute: (args) => aliasesTool(args),
     }] : []),
   ];
 

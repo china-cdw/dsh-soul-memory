@@ -63,6 +63,12 @@ dsh plugin --profile desktop add "$PWD"
 - **图谱可导出 Markdown**：`node scripts/export-memory-md.mjs` 只读打开记忆库，按 kind/id 稳定排序导出节点、边、归档笔记与问题账本；不注册工具，不增加每轮固定 token；不包含 span 原文与笔记正文，敏感节点和敏感摘录只露遮蔽与原因。没有项目归属的历史笔记、以及会话没有绝对目录时写的 `session:` 笔记，会标注「未归属项目（历史笔记）」后一起导出，不会静默消失。默认写到当前目录的 `memory-export.md`，可用 `--db`、`--scope`、`--out` 指定。
 - **参数有出处可查**：归档笔记可带 1–8 条证据位置（材料名、页码/章节条款、≤200 字短摘录、优先级）。写盘前先摘 `<private>` 并打码凭据，绝对路径只保留文件名；`memory_read` 显示位置与摘录，`memory_search` 显示位置，导出脚本带位置。笔记被标敏感后，摘录与正文一样不出现在读取、检索、导出和 `/notes` 路由里；四个出口共用同一处判定（索引标记或文件 front-matter 任一为真即按敏感处理），手工改文件也会立刻生效。
 - **交付规格可核对**：`memory_checklist` 按项目维护交付硬性规格清单，支持 `init` 从模板初始化、`list` 看未核项、`check` / `uncheck` 逐项勾选；模板在 `$DSH_HOME/memory/CHECKLISTS.template.json`，可自己改。它不进系统提示，只在 `memory_brief` 多一行「交付规格 N/M 已核」；`memory.checklists: false` 关掉后不注册工具、不建文件。
+- **换项目能接手**：`memory_handoff` 显式返回当前项目的最近结论标题、核心分节、未闭合问题、待复核约束与交付规格完成度；只给标题与计数，不返回正文，也不进每轮系统提示。`memory.handoff: false` 可关掉。
+- **疑似冲突只看不改**：`memory_conflicts` 用确定性规则（结构键 + 数值/相反结论）列候选对，只给 id 与原因，**不自动取代、不改 `supersedes` / `valid_to`**；是否取代由人核对后决定。`memory.conflicts: false` 可关掉。
+- **敏感复核有队列**：`memory_sensitive pending` 列带「请复核」原因的条目，`confirm` 确认保留并写审计账（`$DSH_HOME/memory/SENSITIVE_REVIEWS.jsonl`）；确认不会把标记洗白，撤销仍走 `unsensitive`。
+- **别名扩检索**：`memory_aliases` 维护术语/型号/厂商/英文名的别名表（`$DSH_HOME/memory/ALIASES.json`）；检索只做一层扩展并标注「别名命中」，别名命中**不算原文证据**，表坏时自动回落空表。`memory.aliases: false` 可关掉。
+- **离线体检报告**：`node scripts/memory-report.mjs --db <evolve.sqlite> --scope <scope> --out <文件>` 只读输出节点/边、分级、孤儿、重复候选、冷记忆、过期约束、待复核敏感与未闭合问题的统计；不注册工具、不增加每轮 token、不含正文。可用 `--stale-days` 调过期口径。
+- **上线前自动备份**：`npm run gate -- --home <DSH_HOME> --source <源码目录> --installed <安装副本>` 先备份源码、安装副本、可读记忆文件与全部图谱库（SQLite `VACUUM INTO`），逐文件校验 sha256 与 `integrity_check`；加 `--deploy` 才同步安装副本，校验不过就不同步。回滚说明写在备份目录的 `manifest.json`。
 
 ## 为什么合成一个插件
 
@@ -202,7 +208,7 @@ dsh plugin --profile desktop add "$PWD"
 
 ## 工具
 
-下表是默认注册的 24 个工具，总开关是 `config.memory.enabled`（设成 false，`memory_*` 与 `soul_*` 一起不注册）。`evolve_status`、`evolve_diagnose`、`evolve_request`、`evolve_tree` 等 `evolve_*` 是另一组，由顶层 `config.enabled` 控制；打开它会同时要求配好 provider/model，否则加载时报错。两组都开时最多 28 个。
+下表是默认注册的 27 个工具，总开关是 `config.memory.enabled`（设成 false，`memory_*` 与 `soul_*` 一起不注册）。`evolve_status`、`evolve_diagnose`、`evolve_request`、`evolve_tree` 等 `evolve_*` 是另一组，由顶层 `config.enabled` 控制；打开它会同时要求配好 provider/model，否则加载时报错。两组都开时最多 31 个。
 
 代码图谱两个工具（`code_explore` / `code_impact`）是可选的：需要额外装一次 [CodeGraph](https://github.com/colbymchenry/codegraph)（`npm i -g @colbymchenry/codegraph`），并在目标仓库跑一次 `codegraph init`。没装或没建索引时它们只回复「怎么装 / 怎么建」，不影响其余记忆功能；`config.codegraph.enabled: false` 可以整个关掉。
 
@@ -221,9 +227,12 @@ dsh plugin --profile desktop add "$PWD"
 | `persona` | 回复风格 | `action`（get/set/custom/disable）、`preset?`、`text?` |
 | `coding_rules` | 编码规范（可弹窗编辑、新增时自动查重） | `action`（show/list/add/propose/pending/approve/reject/forget/dupes）、`text?`、`ids?` |
 | `memory_tier` | 记忆分级与回收（🔴🟡🟢，30 天内可恢复） | `action`（status/collect/restore）、`apply?`、`minAgeDays?`、`ids?` |
-| `memory_sensitive` | 查看/撤销敏感标记；撤销后重新进入注入与检索，并写审计 | `action`（list/unsensitive）、`id?`（支持唯一前缀） |
+| `memory_sensitive` | 查看敏感标记、待复核队列、确认保留与撤销；确认不洗白，撤销后重新进入注入与检索，并写审计 | `action`（list/pending/confirm/unsensitive）、`id?`（支持唯一前缀）、`reason?` |
 | `memory_question` | 未闭合问题账本：开/看/触碰/闭合/放弃；不进入系统提示，闭合结论默认写归档 | `action`（open/list/touch/close/abandon）、`text?`、`owner?`、`id?`、`conclusion?`、`reason?`、`remember?`、`all?`、`limit?` |
 | `memory_checklist` | 交付规格核对清单：初始化/看未核/勾选/取消；按项目隔离，不进系统提示 | `action`（init/list/check/uncheck）、`id?`、`reset?`、`all?` |
+| `memory_handoff` | 项目交接卡：最近结论标题、核心分节、未闭合问题、待复核约束与交付规格完成度；只给标题与计数 | — |
+| `memory_conflicts` | 结构化冲突预警：列同项目下疑似冲突的节点对，只出候选、不自动取代 | `limit?`（默认 20，上限 100） |
+| `memory_aliases` | 领域别名表：术语/型号/厂商/英文名，检索时一层扩展并标注「别名命中」 | `action`（list/add/remove）、`term?`、`aliases?` |
 | `memory_backup` | 备份/搬家：导出 JSON、列备份、从备份恢复 | `action`（export/list/import）、`file?`、`apply?` |
 | `memory_journal` | 回合日志：按天看「这一轮做了什么」 | `action`（read/list）、`days?` |
 | `lessons` | 踩坑记录（可给每条标「靠什么强制」，并区分已强制/还只是线索） | `action`（list/route/forget/clear）、`text?`、`limit?`（默认 50，上限 200）、`fp?`、`level?`（structure/type/check/test/rule）、`enforce?`、`prove?` |
@@ -283,6 +292,9 @@ config:
     staleConstraintDays: 90 # 约束超过多少天在注入时提醒可能过期；0 关闭
     questions: true         # 未闭合问题账本；关掉不注册 memory_question、不建文件
     checklists: true        # 交付规格清单；关掉不注册 memory_checklist、不建文件
+    handoff: true           # 项目交接卡；关掉不注册 memory_handoff
+    conflicts: true         # 冲突候选（确定性规则）；关掉不注册 memory_conflicts
+    aliases: true           # 别名表一层扩展；关掉不注册 memory_aliases，检索零变化
     maintenance: true       # 每 20 轮去重与边衰减
   coding:
     enabled: true
@@ -303,7 +315,7 @@ config:
 示例里**没写**的键用代码默认值（`index.js` 的 `readConfig`），这也给出各自的可调范围：
 
 - `dreaming.*`：`enabled: false`、`autoApply: false`、`idleDelaySeconds: 120`、`minIntervalMinutes: 180`、`maxNotes: 3`、`ai: true`、`provider: ''`、`model: ''`、`maxScanNodes: 60`、`maxRetirePerRun: 20`；
-- `memory.maxNodes: 500`（50–5000）、`verifyArtifacts: true`、`dynamics: true`、`turnLog: true`、`promote: false`、`staleConstraintDays: 90`（0–3650）、`questions: true`（关闭后不注册工具、不建账本文件）、`checklists: true`（关闭后不注册工具、不建文件）、`maintenanceTurns: 20`（5–500）；
+- `memory.maxNodes: 500`（50–5000）、`verifyArtifacts: true`、`dynamics: true`、`turnLog: true`、`promote: false`、`staleConstraintDays: 90`（0–3650）、`questions: true`（关闭后不注册工具、不建账本文件）、`checklists: true`（关闭后不注册工具、不建文件）、`handoff: true`、`conflicts: true`、`aliases: true`（三项关闭后对应工具都不注册，检索/注入逐字不变）、`maintenanceTurns: 20`（5–500）；
 - `codegraph.maxChars: 8000`（1000–40000）、`coding.budget: 3500`（400–8000）、`lessons.budget: 600`（200–4000）。
 
 所以想开 dreaming、改 `maxNodes` 或调预算，直接写进自己的 `cordis.patch.yml` 即可——它们本来就不在示例里，不是不能配。
@@ -442,7 +454,7 @@ node scripts/export-memory-md.mjs --help
 npm test          # 全部自检脚本；任何一项失败即非零退出
 ```
 
-自检脚本随包发布在 `scripts/` 下：核心层 111 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 23 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项，共 350 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
+自检脚本随包发布在 `scripts/` 下：核心层 111 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 23 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 378 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
 
 ---
 

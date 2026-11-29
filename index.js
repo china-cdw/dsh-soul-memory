@@ -28,6 +28,8 @@ import { modeOf, setMode } from './src/session-modes.js'
 import { withNotes } from './src/tool-notes.js'
 import { rememberMatch, rememberReminder } from './src/memory/remember.js'
 import { stripPrivate } from './src/memory/private.js'
+import { findConflicts } from './src/memory/conflicts.js'
+import { expandAliases } from './src/memory/aliases.js'
 import { sessionModeIntent } from './src/memory/mode-intent.js'
 import { readUiSettings } from './src/ui-settings.js'
 import { createRememberCues } from './src/memory/cue.js'
@@ -112,6 +114,12 @@ export function settings(input = {}) {
       questions: boolean(input.memory?.questions, true, 'memory.questions'),
       // 交付规格清单：默认开。关掉时不注册 memory_checklist，也不建 CHECKLISTS.jsonl。
       checklists: boolean(input.memory?.checklists, true, 'memory.checklists'),
+      // 项目交接卡：显式工具，零固定 token；关掉时不注册 memory_handoff。
+      handoff: boolean(input.memory?.handoff, true, 'memory.handoff'),
+      // 领域别名表：默认开；空表时检索行为逐字不变。
+      aliases: boolean(input.memory?.aliases, true, 'memory.aliases'),
+      // 冲突候选：默认开；只用确定性规则，不自动取代；关掉时不注册工具。
+      conflicts: boolean(input.memory?.conflicts, true, 'memory.conflicts'),
       maxNodes: integer(input.memory?.maxNodes, 500, 50, 5000, 'memory.maxNodes'),
       verifyArtifacts: boolean(input.memory?.verifyArtifacts, true, 'memory.verifyArtifacts'),
       // Off by default, deliberately: it changes what the model sees every turn, and a
@@ -331,6 +339,9 @@ export function apply(ctx, input = {}) {
     core: config.memory.enabled,
     questions: config.memory.questions,
     checklists: config.memory.checklists,
+    handoff: config.memory.handoff,
+    conflicts: config.memory.conflicts,
+    aliases: config.memory.aliases,
     coding: config.coding,
     lessons: config.lessons,
     codegraph: config.codegraph,
@@ -340,14 +351,16 @@ export function apply(ctx, input = {}) {
     retireNodes: (agent, ids) => retireDreamNodes(agent, ids),
     restoreNodes: (agent, ids) => restoreDreamNodes(agent, ids),
     listRetiredNodes: (agent) => listDreamRetiredNodes(agent),
-    graphSearch: async (agent, query) => {
+    graphSearch: async (agent, query, extraTerms = []) => {
       if (!config.memory.enabled || !store) return []
       const scope = scopeForAgent(agent)
       if (!scope) return []
       // 带上 id 与「已被取代」标记：memory_search 的图谱结果要能说明来源、也能提示结论过期。
-      return recall(store, scope, query, { limit: 6 }).hits.map(hit => ({
+      const expanded = [...new Set([...(Array.isArray(extraTerms) ? extraTerms : []), ...(config.memory.aliases ? (await expandAliases(String(query || ''))).terms : [])])];
+      const searchQuery = expanded.length ? String(query || '') + ' ' + expanded.join(' ') : query;
+      return recall(store, scope, searchQuery, { limit: 6 }).hits.map(hit => ({
         id: hit.id, kind: hit.kind, claim: hit.claim, superseded: Boolean(hit.supersededAt),
-        evidence: '图谱摘要',
+        evidence: '图谱摘要', ...(expanded.length ? { alias: true } : {}),
       }))
     },
     graphStats: async agent => {
@@ -388,6 +401,17 @@ export function apply(ctx, input = {}) {
         return count ? { count, earliest } : null
       } catch { return null }
     },
+    // 冲突候选只用确定性规则；返回体不带 claim，工具层只渲染 id 与规则名。
+    // 与 supersedes 完全分离：这里不写 valid_to，也不调用任何取代逻辑。
+    conflictProvider: async (agent, { limit = 20 } = {}) => {
+      if (!config.memory.enabled || !store || !config.memory.conflicts) return []
+      const scope = scopeForAgent(agent)
+      if (!scope) return []
+      try {
+        const nodes = store.activeNodes(scope, 400, { kindFirst: true })
+        return findConflicts(nodes, { limit })
+      } catch { return [] }
+    },
     // 敏感清单只回标题类别，不回正文；撤销写库后再落一条审计，便于以后查「谁解的锁」。
     sensitiveNodes: async agent => {
       if (!config.memory.enabled || !store) return []
@@ -414,6 +438,12 @@ export function apply(ctx, input = {}) {
       const scope = scopeForAgent(agent)
       if (!scope) return
       try { store.log({ scope, action: 'memory/unsensitive', actor: 'user', detail: detail ?? null }) } catch { /* 审计失败不影响撤销 */ }
+    },
+    auditReview: async (agent, detail) => {
+      if (!config.memory.enabled || !store) return
+      const scope = scopeForAgent(agent)
+      if (!scope) return
+      try { store.log({ scope, action: 'memory/sensitive-confirm', actor: 'user', detail: detail ?? null }) } catch { /* 审计失败不影响确认 */ }
     },
   })
 
@@ -892,9 +922,11 @@ export function apply(ctx, input = {}) {
                 // 原话层：source=quote 时跳过图谱、直接翻原文（含历史会话），
                 // 用来回答「我当时到底怎么说的」——转述过的节点答不了这个问题。
                 const wanted = String(args.source || 'auto')
+                const aliasExpansion = config.memory.aliases ? await expandAliases(String(args.query || '')) : { terms: [], hits: [] };
+                const recallQuery = aliasExpansion.terms.length ? String(args.query || '') + ' ' + aliasExpansion.terms.join(' ') : args.query;
                 const graph = wanted === 'quote' || wanted === 'external'
                   ? { hits: [], neighbours: [], links: 0, spread: 0 }
-                  : recall(store, scope, args.query, {
+                  : recall(store, scope, recallQuery, {
                       limit: 6,
                       dynamicsView: config.memory.dynamics ? memoryView(store, scope, { now: Date.now() }) : null,
                     })
@@ -928,6 +960,7 @@ export function apply(ctx, input = {}) {
                 }
                 value = {
                   query: args.query,
+                  ...(graph.hits.length && aliasExpansion.hits.length ? { aliasHits: aliasExpansion.hits, aliasNote: '别名命中只用于召回，证据等级仍是图谱摘要/原文副本，不是原文。' } : {}),
                   source: wanted === 'external'
                     ? (spans.length ? 'external' : 'external-empty')
                     : spans.length ? (graph.hits.length ? 'node+span' : 'span') : 'node',

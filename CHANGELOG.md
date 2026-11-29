@@ -1,5 +1,16 @@
 # 变更日志
 
+## 0.4.26
+
+- 新增项目交接卡 `memory_handoff`（N-3）：显式返回最近结论标题、核心分节、未闭合问题、待复核约束与交付规格完成度；只给标题与计数、不返回正文；新版笔记按 scope 过滤，老笔记按全局历史结论保留。`memory.handoff: false` 时不注册工具。
+- 新增敏感复核队列（N-5）：`memory_sensitive pending` 列带「请复核」原因的条目，`confirm` 确认保留并追加 `$DSH_HOME/memory/SENSITIVE_REVIEWS.jsonl` 与审计；确认不改敏感标记、不洗白，撤销仍走 `unsensitive`。
+- 新增离线体检报告（N-6）：`scripts/memory-report.mjs` 只读统计节点/边、分级、孤儿、重复候选、冷记忆、过期约束、待复核敏感与未闭合问题；不注册工具、不增加每轮 token、不含正文；兼容未迁移的旧 schema（缺列时少读字段）。
+- 新增结构化冲突预警（N-4）：`memory_conflicts` 用「kind + 词项结构键 + 数值/相反结论」两条确定性规则列候选对；只给 id 与原因，不自动取代、不碰 `supersedes` / `valid_to`；`memory.conflicts: false` 可关。
+- 新增领域别名表（F-2）：`memory_aliases` 维护术语/型号/厂商/英文名别名；`memory_search` 与 `soul_recall` 一层扩展并标注「别名命中」，别名命中不算原文证据；坏 JSON 告警回落空表，`memory.aliases: false` 时行为逐字不变。
+- 新增上线闸门 `scripts/release-gate.mjs`：先备份源码、安装副本、可读记忆与图谱库（VACUUM INTO），逐文件 sha256 + SQLite integrity_check，校验不过拒绝同步；`--deploy` 才更新安装副本，回滚说明写进 manifest。
+- 复核修复：待复核队列与离线报告改为「索引或 front-matter 任一为敏感」；报告 `--reviews-file` 真正生效；上线闸门备份补齐 ALIASES、SENSITIVE_REVIEWS 与核心记忆文件；交接卡按更新时间排序、不再附未核项正文；`soul_recall` 只在图谱命中时附别名提示，`source=quote` 不误导。
+- 测试：新增交接卡 5、敏感复核 6、体检报告 6、冲突预警 4、别名表 5、上线闸门 2，共 28 项；本版 25 组 378 项。反向验证覆盖 scope 过滤、复核过滤、front-matter 敏感、reviews-file、备份清单、交接排序、别名标注与报告正文遮蔽。
+
 ## 0.4.25
 
 - 修复证据摘录的敏感判定分叉：`memory_read`、`memory_search`、Markdown 导出与 `/notes` 路由改为共用 `src/note-sensitivity.js` 的同一处判定——索引里的 `sensitive` 或笔记 front-matter 的 `sensitive: true`，任一为真即按敏感处理。写入后手工改文件、或索引没来得及对账时，检索与导出也不会再带出摘录。
