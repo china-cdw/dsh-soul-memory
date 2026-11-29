@@ -1,4 +1,6 @@
 import { bounded, terms as termSet } from './util.js'
+import { createPrivateStripper } from './memory/private.js'
+import { egressText } from './memory/egress.js'
 
 /**
  * Retrieval over the live session's own history.
@@ -257,13 +259,18 @@ export function expandRange(session, from, to, { limit = 2000, maxEvents = 200, 
   let clipped = false
   let clipSkip = 0
   let pendingSkip = skipBytes
+  // <private> 可能跨事件：用一个有状态的剥除器，不能每条事件各剥一次。
+  const privateStripper = createPrivateStripper()
   for (let seq = start; seq <= end; seq++) {
     if (events >= cap) { hitCap = true; break }
     const event = session.eventAt(seq)
     // 指定区间的起点不存在时也要清掉 offset：否则 skip 会顺延到下一条真实事件，
     // 悄悄吃掉它的开头（offset 只作用于调用方指定的那一条事件）。
     if (!event) { pendingSkip = 0; continue }
-    const text = textOfEvent(event).trim()
+    const rawText = textOfEvent(event).trim()
+    // 出口统一脱敏：私密段、PII、凭据都不能从 soul_expand 直接回放给模型。
+    const safe = rawText ? egressText(rawText, { strip: privateStripper }) : { text: '', hidden: false }
+    const text = safe.text
     // 即使这条事件为空，也要先把 offset 消费掉：否则 skip 会顺延到后面的条目，
     // 悄悄吃掉下一条事件的开头。
     // offset 只作用于调用方指定的那一条事件，用掉即清零；否则会连带切掉后续事件。

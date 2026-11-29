@@ -1,5 +1,13 @@
 # 变更日志
 
+## 0.4.29
+
+- 检索改为“字面量优先”：问句里带路径、错误码、版本号或大写标识符时，`soul_recall` 不再被图谱的 2 条摘要挡住，会同时查原文；FTS 与 LIKE 两路并行并按整串字面命中优先排序，FTS 命中不再压掉精确 LIKE。三个词以上先 AND，零结果再退 OR。
+- 新增 `soul_grep`：按字面量或正则查会话原文里的路径、错误码、命令和行号，只返回 seq 与命中行短片段（`countOnly` 只数数量，`cursor` 翻页），要逐字原文继续用 `soul_expand`；`memory.grep: false` 时不注册。
+- 检索加预算：每轮默认最多 3 次、约 12KB（`memory.retrievalCalls` / `memory.retrievalBytes`），次数与字节都在返回前算；连续两次零命中返回 `retrieval_no_progress`，要求停止换词重搜；结果本身超剩余字节时整条丢弃，不静默截断。
+- 原文出口统一脱敏：`soul_recall`、`soul_grep`、`soul_expand` 共用 `src/memory/egress.js`，private 段跨事件剥离，凭据整段替换、PII 遮蔽；原文索引增加保留期，默认本地 90 天、外部转录 7 天，删除时同步清 FTS 行。
+- 测试：核心层 115 → 125 项（新增字面量优先、AND/OR、出口脱敏、expand 跨事件 private、保留期、grep 翻页/countOnly、次数预算、连续零命中、schema 10 升级、字节预算 10 项），共 25 组 396 项。
+
 ## 0.4.28
 
 - 核心记忆满预算改为拒绝写入（对齐 hermes-agent 的 MemoryStore）：append 或会让内容变长的 replace 超过 3000 字时返回 `E_CORE_FULL`，写明当前字数、写入后字数、超出多少与各分节占用，不再先写盘再靠注入截断；remove 与只缩短的 replace 始终放行，超限文件可以一步步精简。

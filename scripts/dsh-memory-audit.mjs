@@ -26,7 +26,7 @@ import { chunkItems, parseCleanupVerdicts } from '../src/dreaming.js';
 import { setMode } from '../src/session-modes.js';
 import { detectPii, piiKinds } from '../src/memory/pii.js';
 import { staleSuffix } from '../src/memory/staleness.js';
-import { ingest, searchIndex } from '../src/span-index.js';
+import { grepSpans, ingest, searchIndex } from '../src/span-index.js';
 import { DatabaseSync } from 'node:sqlite';
 
 // 锁测试要快：默认等待 35s，这里压到 300ms（withIndexLock 每次调用时读取）。
@@ -896,10 +896,10 @@ await t.test('未闭合/嵌套的 <private> 不会把私密内容漏出去', asy
   const nested = stripPrivate('<private>外层 A<private>内层 B</private>外层 C</private>公开结尾');
   assert.equal(nested.text, '公开结尾');
   assert.doesNotMatch(nested.text, /外层|内层/);
-  // 孤立的 </private> 没有开标签可配，按「上一个分片开了口」处理：摘到文末。
+  // 孤立的 </private> 没有开标签可配，无法判断私密段从哪里开始；整段不输出。
   // 宁可多摘一段，也不把用户标注过的内容留在盘上。
   const stray = stripPrivate('公开 A</private>公开 B');
-  assert.equal(stray.text, '公开 A');
+  assert.equal(stray.text, '');
   assert.ok(stray.removed > 0);
 });
 
@@ -1592,6 +1592,198 @@ await t.test('T-1 四出口：注入、命中、联想、统计与原文都不�
   } finally { store.close(); }
 });
 
+await t.test('R-1 检索：FTS 与 LIKE 并行，字面命中优先', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:retrieval';
+    store.putSpans(scope, 's-a', [{ seq: 1, kind: 'x', text: 'core memory 说明', hash: 'r1' }]);
+    store.putSpans(scope, 's-b', [{ seq: 2, kind: 'x', text: '路径 E_CORE_FULL 的报错', hash: 'r2' }]);
+    const fts = searchIndex(store, scope, 'memory', { limit: 3 });
+    assert.ok(fts.searched.fts > 0, 'FTS 应能检索：' + JSON.stringify(fts.searched));
+    const out = searchIndex(store, scope, 'E_CORE_FULL', { limit: 3 });
+    assert.ok(out.searched.like > 0, 'LIKE 应能检索：' + JSON.stringify(out.searched));
+    assert.equal(out.spans[0].seq, 2, '字面命中行应排第一：' + JSON.stringify(out.spans));
+    assert.equal(out.spans[0].exact, true, '应标出整串字面命中');
+  } finally { store.close(); }
+});
+
+await t.test('R-2 检索：三个词优先 AND，零结果再退 OR', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:and';
+    store.putSpans(scope, 's-and', [{ seq: 1, kind: 'x', text: 'alpha beta gamma 都在', hash: 'r3' }]);
+    const out = searchIndex(store, scope, 'alpha beta gamma', { limit: 3 });
+    assert.equal(out.searched.mode, 'and', '应先用 AND：' + JSON.stringify(out.searched));
+    assert.equal(out.spans.length, 1, '应命中：' + JSON.stringify(out));
+    const orScope = 'project:or';
+    store.putSpans(orScope, 's-or', [{ seq: 2, kind: 'x', text: 'alpha beta 少一个词', hash: 'r3b' }]);
+    const fallback = searchIndex(store, orScope, 'alpha beta gamma', { limit: 3 });
+    assert.equal(fallback.searched.mode, 'or', 'AND 零结果应退 OR：' + JSON.stringify(fallback.searched));
+    assert.ok(fallback.spans.length > 0, '退 OR 后应命中：' + JSON.stringify(fallback));
+  } finally { store.close(); }
+});
+
+await t.test('R-3 检索出口：凭据与 PII 不返回原文', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:egress';
+    store.putSpans(scope, 's-egress', [
+      { seq: 1, kind: 'x', text: 'password: hunter2secret', hash: 'r4a' },
+      { seq: 2, kind: 'x', text: '手机号 13812345678', hash: 'r4b' },
+    ]);
+    const credential = JSON.stringify(searchIndex(store, scope, 'password', { limit: 3 }).spans);
+    assert.doesNotMatch(credential, /hunter2secret/, '凭据不该带出：' + credential);
+    assert.match(credential, /敏感凭据|凭据规则/, '凭据应被单独遮蔽：' + credential);
+    const pii = JSON.stringify(searchIndex(store, scope, '13812345678', { limit: 3 }).spans);
+    assert.doesNotMatch(pii, /13812345678/, 'PII 不该带出：' + pii);
+    assert.match(pii, /手机号/, 'PII 应标出类别：' + pii);
+  } finally { store.close(); }
+});
+
+await t.test('R-4 expand：跨事件 private 与敏感内容都隐藏', async () => {
+  const event = (text) => ({ type: 'user/message', data: { message: { content: [{ type: 'text', text }] } } });
+  const session = {
+    eventAt: (seq) => seq === 1 ? event('<private>秘密甲 13812345678')
+      : seq === 2 ? event('秘密乙 13900001111</private> 可见尾部')
+      : seq === 3 ? event('password: hunter2secret') : null,
+  };
+  const out = expandRange(session, 1, 3, { limit: 4000 });
+  assert.doesNotMatch(out.text, /13812345678|13900001111/, 'private 里的号码不该出现：' + out.text);
+  assert.doesNotMatch(out.text, /秘密甲|秘密乙/, '跨事件 private 正文不该出现：' + out.text);
+  assert.doesNotMatch(out.text, /hunter2secret/, '凭据不该出现：' + out.text);
+  assert.match(out.text, /可见尾部/, '闭合标签后的可见内容应保留：' + out.text);
+  assert.match(out.text, /已隐藏/, '应留下遮蔽说明：' + out.text);
+  const tail = expandRange(session, 2, 2, { limit: 4000 });
+  assert.doesNotMatch(tail.text, /秘密乙|13900001111/, '从 private 中间起读不能泄漏前缀：' + tail.text);
+  assert.equal(tail.text, '', '从 private 中间起读无法确认起点时整段隐藏：' + tail.text);
+});
+
+await t.test('R-5 保留期：本地 30 天、外部 7 天，fts 不残留', async () => {
+  const now = Date.now();
+  const day = 86400000;
+  const store = new Store(':memory:', { now: () => now, spanRetentionDays: 30, externalRetentionDays: 7 });
+  try {
+    const scope = 'project:retention';
+    store.putSpans(scope, 's-local', [{ seq: 1, kind: 'x', text: '四十天前的本地记录', hash: 'old-local', created: now - 40 * day }]);
+    assert.equal(store.spanCoverage(scope).spans, 0, '本地超 30 天应删');
+    store.putSpans(scope, 'qclaw:ext', [{ seq: 2, kind: 'x', text: '十天前的外部记录', hash: 'old-ext', created: now - 10 * day }]);
+    assert.equal(store.spanCoverage(scope).spans, 0, '外部超 7 天应删');
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM span_fts').get().n, 0, 'fts 不能残留孤儿行');
+    store.putSpans(scope, 's-local', [{ seq: 3, kind: 'x', text: '刚写入的本地记录', hash: 'new-local', created: now }]);
+    assert.equal(store.spanCoverage(scope).spans, 1, '新鲜记录应保留');
+  } finally { store.close(); }
+});
+
+await t.test('R-5b 升级：schema 10 的 span 缺 created 也能打开并回填', async () => {
+  const db10 = join(memoryDir, 'schema10-span-created.sqlite');
+  const raw = new DatabaseSync(db10);
+  raw.exec(`CREATE TABLE span(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, session TEXT NOT NULL,
+    seq INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL,
+    text TEXT NOT NULL, bytes INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0,
+    sensitive_reason TEXT);
+    INSERT INTO span(scope,session,seq,kind,hash,text,bytes) VALUES('project:v10','s-v10',1,'x','v10-hash','旧 span 保留',12);
+    PRAGMA user_version=10;`);
+  raw.close();
+  const upgraded = new Store(db10);
+  try {
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 11, '应升到 11');
+    const cols = upgraded.db.prepare('PRAGMA table_info(span)').all().map((c) => c.name);
+    assert.ok(cols.includes('created'), 'span 应补出 created 列：' + cols.join(','));
+    const row = upgraded.db.prepare("SELECT text, created FROM span WHERE hash='v10-hash'").get();
+    assert.equal(row?.text, '旧 span 保留', '旧记录不能丢');
+    assert.ok(row?.created > 0, '旧记录应按升级时点回填 created：' + JSON.stringify(row));
+  } finally { upgraded.close(); }
+});
+
+await t.test('R-6 grep：字面、正则、countOnly、翻页与 scope', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:grep';
+    store.putSpans(scope, 's-grep', [
+      { seq: 1, kind: 'x', text: '路径 E:/repo/a.js 失败', hash: 'g1' },
+      { seq: 2, kind: 'x', text: '路径 E:/repo/b.js 成功', hash: 'g2' },
+      { seq: 3, kind: 'x', text: '无关内容', hash: 'g3' },
+      { seq: 4, kind: 'x', text: '<private>' + 'x'.repeat(300) + '</private> 路径 E:/repo/c.js 失败', hash: 'g4' },
+    ]);
+    store.putSpans(scope, 'qclaw:ext', [{ seq: 9, kind: 'x', text: '外部 E:/repo/ext.js', hash: 'g-ext' }]);
+    const one = grepSpans(store, scope, 'E:/repo/a.js', { target: 'project', currentSession: 's-grep' });
+    assert.equal(one.total, 1, '字面应命中一条：' + JSON.stringify(one));
+    assert.equal(one.matches[0].current, true, '应标记当前会话');
+    const hidden = grepSpans(store, scope, 'E:/repo/c.js', { target: 'project', context: 80 });
+    assert.match(hidden.matches[0].snippet, /E:\/repo\/c\.js/, 'private 前缀后仍应给出正确片段：' + JSON.stringify(hidden));
+    assert.doesNotMatch(hidden.matches[0].snippet, /x{20}/, 'private 内容不能进片段');
+    const rePrivate = grepSpans(store, scope, 'E:/repo/c\\.js', { target: 'project', regex: true, context: 80 });
+    assert.match(rePrivate.matches[0].snippet, /E:\/repo\/c\.js/, '正则也应在脱敏文本上定位：' + JSON.stringify(rePrivate));
+    const page = grepSpans(store, scope, 'E:/repo/', { target: 'project', limit: 1 });
+    assert.equal(page.total, 4, '项目范围应含外部记录：' + JSON.stringify(page));
+    assert.equal(page.matches.length, 1, 'limit 应生效');
+    assert.equal(page.next, 1, '应给出下一页游标：' + JSON.stringify(page));
+    const page2 = grepSpans(store, scope, 'E:/repo/', { target: 'project', limit: 1, cursor: page.next });
+    assert.equal(page2.next, 2, '第二页应继续：' + JSON.stringify(page2));
+    const page4 = grepSpans(store, scope, 'E:/repo/', { target: 'project', limit: 1, cursor: 3 });
+    assert.equal(page4.matches.length, 1, '末页应有一条');
+    assert.equal(page4.next, null, '末页不应再给游标：' + JSON.stringify(page4));
+    const re = grepSpans(store, scope, 'E:/repo/[abc]\\.js', { target: 'project', regex: true, limit: 3 });
+    assert.equal(re.total, 3, '正则应命中三条：' + JSON.stringify(re));
+    const count = grepSpans(store, scope, 'E:/repo/', { target: 'project', countOnly: true });
+    assert.equal(count.count, 4, 'countOnly 应只给数量：' + JSON.stringify(count));
+    assert.equal(count.matches, undefined, 'countOnly 不该返回片段');
+    const onlySession = grepSpans(store, scope, 'E:/repo/', { target: 'session', session: 's-grep' });
+    assert.equal(onlySession.total, 3, 'session 范围不该含外部记录：' + JSON.stringify(onlySession));
+    const onlyExternal = grepSpans(store, scope, 'E:/repo/', { target: 'external' });
+    assert.equal(onlyExternal.total, 1, 'external 范围只该有外部记录：' + JSON.stringify(onlyExternal));
+  } finally { store.close(); }
+});
+
+await t.test('R-7 工具预算：第三次 soul_grep 被次数拦下', async () => {
+  const world = makeCtx();
+  world.ctx.get = (key) => key === 'workingDirectory' ? { get: () => home.dir } : undefined;
+  world.ctx.systemPrompt.context = () => ({ dispose() {} });
+  world.ctx.commands = { register: () => ({ dispose() {} }) };
+  apply(world.ctx, { memory: { enabled: true, retrievalCalls: 2, retrievalBytes: 8000 }, enabled: false, database: ':memory:' });
+  const event = (text) => ({ type: 'user/message', data: { message: { content: [{ type: 'text', text }] } } });
+  const agent = { session: { id: 's-budget', header: { cwd: home.dir }, seq: 2, eventAt: (seq) => seq === 1 ? event('路径 E:/repo/a.js 报错') : null } };
+  const first = JSON.parse(await callTool(world.tools, 'soul_grep', { query: 'E:/repo/a.js' }, { agent }));
+  assert.equal(first.total, 1, '第一次应命中：' + JSON.stringify(first));
+  const second = JSON.parse(await callTool(world.tools, 'soul_grep', { query: 'E:/repo/a.js' }, { agent }));
+  assert.equal(second.total, 1, '第二次也应命中：' + JSON.stringify(second));
+  const third = JSON.parse(await callTool(world.tools, 'soul_grep', { query: 'E:/repo/a.js' }, { agent }));
+  assert.equal(third.error, 'retrieval_budget_exhausted', '第三次应被次数拦下：' + JSON.stringify(third));
+});
+
+await t.test('R-8 工具预算：连续零命中后停止换词重搜', async () => {
+  const world = makeCtx();
+  world.ctx.get = (key) => key === 'workingDirectory' ? { get: () => home.dir } : undefined;
+  world.ctx.systemPrompt.context = () => ({ dispose() {} });
+  world.ctx.commands = { register: () => ({ dispose() {} }) };
+  apply(world.ctx, { memory: { enabled: true, retrievalCalls: 5, retrievalBytes: 8000 }, enabled: false, database: ':memory:' });
+  const agent = { session: { id: 's-miss', header: { cwd: home.dir }, seq: 1, eventAt: () => null } };
+  const first = JSON.parse(await callTool(world.tools, 'soul_recall', { query: 'zzzznotfound' }, { agent }));
+  assert.ok(Array.isArray(first.spans) && !first.error, '第一次应是正常结果：' + JSON.stringify(first));
+  await callTool(world.tools, 'soul_recall', { query: 'zzzznotfound' }, { agent });
+  const third = JSON.parse(await callTool(world.tools, 'soul_recall', { query: 'zzzznotfound' }, { agent }));
+  assert.equal(third.error, 'retrieval_no_progress', '连续两次零命中后应停止：' + JSON.stringify(third));
+});
+
+await t.test('R-9 工具预算：字节用尽后不再执行', async () => {
+  const world = makeCtx();
+  world.ctx.get = (key) => key === 'workingDirectory' ? { get: () => home.dir } : undefined;
+  world.ctx.systemPrompt.context = () => ({ dispose() {} });
+  world.ctx.commands = { register: () => ({ dispose() {} }) };
+  apply(world.ctx, { memory: { enabled: true, retrievalCalls: 5, retrievalBytes: 3000 }, enabled: false, database: ':memory:' });
+  const event = (text) => ({ type: 'user/message', data: { message: { content: [{ type: 'text', text }] } } });
+  const agent = { session: { id: 's-bytes', header: { cwd: home.dir }, seq: 2, eventAt: (seq) => seq === 1 ? event('a'.repeat(1000)) : null } };
+  const results = [];
+  for (let i = 0; i < 4; i += 1) {
+    results.push(JSON.parse(await callTool(world.tools, 'soul_expand', { from: 1, to: 1, limit: 2000 }, { agent })));
+  }
+  const failedAt = results.findIndex((item) => item.error === 'retrieval_bytes_exhausted');
+  assert.ok(failedAt > 0, '连续大结果应触发字节预算：' + JSON.stringify(results));
+  assert.ok(results.slice(0, failedAt).every((item) => typeof item.text === 'string' && item.text.length > 0), '预算内应正常返回：' + JSON.stringify(results));
+  assert.ok(results[failedAt].used >= 2000, '应报出已用字节：' + JSON.stringify(results[failedAt]));
+});
+
 await t.test('M-3 撤销：笔记与图谱节点清位后重新进入注入', async () => {
   const phone = '13900001111';
   const saved = await callTool(tools1, 'memory_write', { title: '撤销测试', content: '联系人手机号 ' + phone, force: true });
@@ -1648,7 +1840,7 @@ await t.test('M-2/M-4 升级：先备份、只补列、不再自动标敏感', a
   raw.close();
   const upgraded = new Store(db8);
   try {
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 10, '应升到 10');
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 11, '应升到 11');
     assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node').get().c, count, '条数不能变');
     assert.equal(upgraded.nodeRow('m-device').sensitive, false, '迁移不该自动把设备编号标成敏感');
     assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node WHERE sensitive=1').get().c, 0, '1000 条设备编号不该被回填成敏感');

@@ -11,11 +11,11 @@ import { readDefaults } from './src/harness.js'
 import { turnCounter } from './src/gate.js'
 import { hostProbe } from './src/host-probe.js'
 import { createHostRunner } from './src/host-runner.js'
-import { projectScope, bounded, boolean, integer, human, textBlocks, fail, sameTask, redact, terms as termSet, injected } from './src/util.js'
+import { projectScope, bounded, boolean, hash, integer, human, textBlocks, fail, sameTask, redact, terms as termSet, injected } from './src/util.js'
 import { MemoryBuffer, capture, projectionText, recall, neighbourhood, consolidate, recordLookup, recordHandoff, recordCorrection, mergeDuplicates, view, fileFingerprint, promoteTurn } from './src/memory.js'
 import { memoryView, explain, retire, restore, periphery } from './src/graph-memory.js'
 import { searchSession, expandRange, MAX_SEQ, validateExpandArgs } from './src/session-search.js'
-import { ingest, searchIndex } from './src/span-index.js'
+import { grepSpans, ingest, looksLiteral, searchIndex } from './src/span-index.js'
 import { refreshExternal, externalCoverage } from './src/external-sessions.js'
 import { sizeReport, COMPONENTS } from './src/tree.js'
 import { createComponents, cwdForAgent } from './src/components.js'
@@ -141,6 +141,14 @@ export function settings(input = {}) {
       // retirement, which changes what the model sees and stays manual.
       maintenance: boolean(input.memory?.maintenance, true, 'memory.maintenance'),
       maintenanceTurns: integer(input.memory?.maintenanceTurns, 20, 5, 500, 'memory.maintenanceTurns'),
+      // 检索预算：次数和字节一起限，防止换词重搜把上下文吃光。
+      retrievalCalls: integer(input.memory?.retrievalCalls, 3, 1, 10, 'memory.retrievalCalls'),
+      retrievalBytes: integer(input.memory?.retrievalBytes, 12000, 2000, 40000, 'memory.retrievalBytes'),
+      // 精确检索工具：默认开；关掉时 soul_grep 不注册，soul_recall 仍可用。
+      grep: boolean(input.memory?.grep, true, 'memory.grep'),
+      // 原文保留期：本地 90 天、外部转录 7 天；0 表示只按条数上限保留。
+      spanRetentionDays: integer(input.memory?.spanRetentionDays, 90, 0, 3650, 'memory.spanRetentionDays'),
+      externalRetentionDays: integer(input.memory?.externalRetentionDays, 7, 0, 3650, 'memory.externalRetentionDays'),
     },
   }
   if (config.learning) throw new Error('独立版不提供后台记忆提炼')
@@ -227,6 +235,21 @@ const tools = [
       query: str('要回捞的关键词、路径、命令或错误码'),
       k: int('可选：原文片段条数，默认 3，最多 5（0 等同默认）', { minimum: 0, maximum: 5 }),
       source: str('可选：auto（默认，先查图谱，命中少时翻原文）/ quote（只翻原文，含历史会话）/ graph（只查图谱，不读不写原文）/ external（翻本机其他 AI 工具的对话记录）', { enum: ['auto', 'quote', 'graph', 'external'] }),
+    },
+    required: ['query'],
+  },
+  {
+    name: 'soul_grep',
+    description: '精确检索会话原文：按字面量或正则找路径、错误码、命令、行号，只返回命中的 seq 与短片段，不返回大段正文；要逐字原文再用 soul_expand。不调用模型、不花钱。',
+    notes: '只读；命中只给指针；与 soul_recall 共用每轮检索预算；不调用模型、不花钱。',
+    properties: {
+      query: str('要精确查找的字面量，或 regex=true 时的正则（至少 2 个字符）'),
+      regex: { type: 'boolean', description: '可选：把 query 当正则（默认 false，按字面量）' },
+      scope: str('可选：project（默认，当前项目全部会话）/ session（仅当前会话）/ external（本机其他 AI 工具的转录）', { enum: ['project', 'session', 'external'] }),
+      limit: int('可选：返回条数，默认 3，最多 5', { minimum: 1, maximum: 5 }),
+      context: int('可选：命中行前后各保留多少字符，默认 80，最多 200', { minimum: 0, maximum: 200 }),
+      countOnly: { type: 'boolean', description: '可选：只数命中条数，不返回片段' },
+      cursor: int('可选：翻页游标，用上次返回的 next', { minimum: 0 }),
     },
     required: ['query'],
   },
@@ -448,7 +471,7 @@ export function apply(ctx, input = {}) {
   })
 
   try {
-    store = new Store(config.database, { maxNodes: config.memory.maxNodes })
+    store = new Store(config.database, { maxNodes: config.memory.maxNodes, spanRetentionDays: config.memory.spanRetentionDays, externalRetentionDays: config.memory.externalRetentionDays })
   } catch (e) {
     console.error('dsh-soul-memory: 图谱库打开失败，已降级为纯文件记忆（MEMORY.md / notes / 编码规范 / 踩坑记录仍可用）：' + (e?.message ?? e))
     // 立即把环境变量还原：init 里改过它，若留着，同进程其他读它的代码会一直指向这个打不开的库。
@@ -551,7 +574,38 @@ export function apply(ctx, input = {}) {
   // Retrieval budget per turn. Without it the sufficiency hint becomes an open invitation:
   // one question produced twenty lookups, which costs more than the summary it replaced.
   const lookups = new Map()
-  const MAX_LOOKUPS_PER_TURN = 3
+  const MAX_LOOKUPS_PER_TURN = config.memory.retrievalCalls
+  const MAX_LOOKUP_BYTES = config.memory.retrievalBytes
+  const lookupState = sid => {
+    let state = lookups.get(sid)
+    if (!state) {
+      state = { calls: 0, bytes: 0, misses: 0 }
+      lookups.set(sid, state)
+    }
+    return state
+  }
+  // 先查预算再执行；错误对象直接作为工具结果，避免无效查询也扣次数。
+  const lookupBudget = (state, { progress = true } = {}) => {
+    if (state.calls >= MAX_LOOKUPS_PER_TURN) {
+      return { error: 'retrieval_budget_exhausted', used: state.calls, limit: MAX_LOOKUPS_PER_TURN,
+        note: '本轮的检索次数已用完。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
+    }
+    if (state.bytes >= MAX_LOOKUP_BYTES) {
+      return { error: 'retrieval_bytes_exhausted', used: state.bytes, limit: MAX_LOOKUP_BYTES,
+        note: '本轮的检索字节预算已用完。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
+    }
+    if (progress && state.misses >= 2) {
+      return { error: 'retrieval_no_progress', used: state.calls, limit: MAX_LOOKUPS_PER_TURN,
+        note: '连续两次检索都没有命中；不要继续换词重搜，用现有信息作答并说明缺口。\n[err:E_BUDGET]' }
+    }
+    state.calls += 1
+    return null
+  }
+  // 审计只记查询哈希和命中数，不把原话写进账本。
+  const auditRetrieval = (scope, detail) => {
+    if (!store) return
+    try { store.log({ scope, action: 'retrieval', actor: 'model', gate: 'tool', detail }) } catch { /* 账本失败不影响回答 */ }
+  }
   // Idle maintenance bookkeeping: a project is due once `maintenanceTurns` turns have passed
   // since its last pass. The counter lives in meta so a restart does not restart the clock.
   const maintenanceDue = new Set()
@@ -872,7 +926,7 @@ export function apply(ctx, input = {}) {
               const reminder = cue ? rememberReminder(cue.text, cue.at) : ''
               if (!card) return reminder
               const body = needsLookup.get(String(agent.session.id))
-                ? `${card}\n[提示] 本轮问题与卡片重合很低：先 soul_recall 查原文（本轮最多 3 次），再回答，不要凭印象。`
+                ? `${card}\n[提示] 本轮问题与卡片重合很低：先 soul_recall 或 soul_grep 查原文（本轮最多 ${MAX_LOOKUPS_PER_TURN} 次、约 ${Math.round(MAX_LOOKUP_BYTES / 1024)}KB），再回答，不要凭印象。`
                 : card
               return reminder ? `${body}\n\n${reminder}` : body
             } catch { return '' }
@@ -882,6 +936,7 @@ export function apply(ctx, input = {}) {
 
     // ---- tools ------------------------------------------------------------
     for (const definition of tools) {
+      if (definition.name === 'soul_grep' && !config.memory.grep) continue
       if (definition.name.startsWith('soul_') ? !config.memory.enabled : !config.enabled) continue
       disposers.push(ctx.tools.register({
         name: definition.name, description: withNotes(definition.description, definition.notes), output,
@@ -906,21 +961,81 @@ export function apply(ctx, input = {}) {
               if (!Number.isInteger(offset) || offset < 0) return { text: '参数 offset 必须是非负整数\n[err:E_ARG]' }
             }
           }
+          if (definition.name === 'soul_grep') {
+            if (args.regex !== undefined && typeof args.regex !== 'boolean') return { text: '参数 regex 必须是布尔值\n[err:E_ARG]' }
+            if (args.countOnly !== undefined && typeof args.countOnly !== 'boolean') return { text: '参数 countOnly 必须是布尔值\n[err:E_ARG]' }
+            if (args.scope !== undefined && !['project', 'session', 'external'].includes(String(args.scope))) return { text: '参数 scope 只能是 project/session/external\n[err:E_ARG]' }
+            for (const [key, min, max] of [['limit', 1, 5], ['context', 0, 200], ['cursor', 0, 1000000]]) {
+              if (args[key] === undefined) continue
+              const n = Number(args[key])
+              if (!Number.isInteger(n) || n < min || n > max) return { text: `参数 ${key} 必须是 ${min}-${max} 的整数\n[err:E_ARG]` }
+            }
+          }
           const { session, scope } = describe(exec.agent)
           const current = evolve?.current(scope)
           let value
           if (definition.name === 'evolve_status') value = { ...evolve.status(scope), hostProbe: runner.capability(session && exec.agent) }
           else if (definition.name === 'evolve_tree') value = current ? sizeReport(current.files) : sizeReport(readDefaults())
+          else if (definition.name === 'soul_grep') {
+            const sid = String(session.id)
+            const state = lookupState(sid)
+            const budget = lookupBudget(state)
+            if (budget) value = budget
+            else {
+              const target = String(args.scope || 'project')
+              let indexed = null
+              let external = null
+              if (target === 'external') {
+                external = refreshExternal(store, scope, { budgetMs: 500 })
+                external.agents = externalCoverage(store, scope)
+              } else {
+                indexed = ingest(store, scope, session)
+              }
+              const remaining = MAX_LOOKUP_BYTES - state.bytes
+              const room = Math.min(2000, remaining - 300)
+              const found = remaining > 500 ? grepSpans(store, scope, String(args.query || ''), {
+                target,
+                session: sid,
+                currentSession: sid,
+                regex: args.regex === true,
+                limit: Math.max(1, Math.min(5, Number(args.limit) || 3)),
+                context: Math.max(0, Math.min(200, Number(args.context) || 80)),
+                countOnly: args.countOnly === true,
+                cursor: Math.max(0, Number(args.cursor) || 0),
+                maxBytes: room,
+              }) : { error: 'retrieval_bytes_exhausted', used: state.bytes, limit: MAX_LOOKUP_BYTES,
+                note: '本轮的检索字节预算只剩不到 500 字节，已不再执行检索。用已有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
+              if (found.error) value = found
+              else {
+                if (found.total) state.misses = 0
+                else state.misses += 1
+                value = {
+                  query: args.query,
+                  source: target === 'external' ? 'external' : 'span',
+                  ...found,
+                  ...(indexed ? { indexed: { added: indexed.added, remaining: indexed.remaining } } : {}),
+                  ...(external ? { external } : {}),
+                }
+                auditRetrieval(scope, { tool: 'soul_grep', queryHash: hash(String(args.query || '')), hits: found.total ?? found.count ?? 0, bytes: found.bytes ?? 0, scope: target })
+              }
+            }
+          }
           else if (definition.name === 'soul_recall' || definition.name === 'soul_expand') {
             const sid = String(session.id)
-            const used = lookups.get(sid) ?? 0
-            if (used >= MAX_LOOKUPS_PER_TURN) {
-              value = { error: 'retrieval_budget_exhausted', used, limit: MAX_LOOKUPS_PER_TURN,
-                note: '本轮的检索次数已用完。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
-            } else {
-              lookups.set(sid, used + 1)
-              if (definition.name === 'soul_expand') value = expandRange(session, Number(args.from), Number(args.to), { limit: args.limit, maxEvents: args.maxEvents, offset: args.offset })
-              else {
+            const state = lookupState(sid)
+            const budget = lookupBudget(state, { progress: definition.name !== 'soul_expand' })
+            if (budget) value = budget
+            else {
+              if (definition.name === 'soul_expand') {
+                const room = MAX_LOOKUP_BYTES - state.bytes - 500
+                if (room < 200) {
+                  value = { error: 'retrieval_bytes_exhausted', used: state.bytes, limit: MAX_LOOKUP_BYTES,
+                    note: '本轮的检索字节预算已用完。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
+                } else {
+                  const asked = args.limit === undefined ? 2000 : (Number.isFinite(Number(args.limit)) ? Math.max(0, Math.floor(Number(args.limit))) : 2000)
+                  value = expandRange(session, Number(args.from), Number(args.to), { limit: Math.min(asked, room), maxEvents: args.maxEvents, offset: args.offset })
+                }
+              } else {
                 // 原话层：source=quote 时跳过图谱、直接翻原文（含历史会话），
                 // 用来回答「我当时到底怎么说的」——转述过的节点答不了这个问题。
                 const wanted = String(args.source || 'auto')
@@ -942,14 +1057,20 @@ export function apply(ctx, input = {}) {
                   external = refreshExternal(store, scope, { budgetMs: 500 })
                   external.agents = externalCoverage(store, scope)
                 }
+                let searched = null
+                // 带路径、错误码、版本号、标识符的问句按字面量走原文优先：图谱摘要
+                // 天然丢这些细节，只有逐字副本能回答「哪个文件哪一行」。
+                const literal = looksLiteral(String(args.query || ''))
                 // source=graph 是「只查图谱」：既不写 span、也不记 lookup，短路掉整段原文检索。
-                if (wanted !== 'graph' && (wanted === 'quote' || wanted === 'external' || graph.hits.length < 2)) {
+                if (wanted !== 'graph' && (wanted === 'quote' || wanted === 'external' || literal || graph.hits.length < 2)) {
                   if (wanted !== 'external') indexed = ingest(store, scope, session)
                   const found = searchIndex(store, scope, args.query, {
                     limit: Math.max(1, Math.min(5, Number(args.k) || 3)),
                     currentSession: sid,
                     externalOnly: wanted === 'external',
+                    maxBytes: Math.max(400, Math.min(4000, MAX_LOOKUP_BYTES - state.bytes - 1000)),
                   })
+                  searched = found.searched
                   // The quote layer is the most literal evidence there is; say so, since it
                   // used to come back with no provenance label at all.
                   spans = found.spans.map(row => ({ ...row, match: 'quote' }))
@@ -959,6 +1080,9 @@ export function apply(ctx, input = {}) {
                   // makes the next expansion jump to the wrong text.
                   const localSpans = spans.filter(row => !String(row.session ?? '').includes(':'))
                   if (localSpans.length && wanted !== 'external') recordLookup(store, scope, args.query, localSpans)
+                  if (spans.length || graph.hits.length) state.misses = 0
+                  else state.misses += 1
+                  auditRetrieval(scope, { tool: 'soul_recall', queryHash: hash(String(args.query || '')), hits: spans.length, bytes: found.bytes, scope: wanted })
                 }
                 value = {
                   query: args.query,
@@ -973,6 +1097,8 @@ export function apply(ctx, input = {}) {
                   neighbours: graph.neighbours.map(row => ({ ...row, evidence: '关联推断' })),
                   spans: spans.map(row => ({ ...row, evidence: '原文副本' })),
                   coverage: store.spanCoverage(scope),
+                  ...(searched ? { retrieval: searched } : {}),
+                  ...(searched || wanted === 'graph' ? {} : { routingNote: `图谱命中 ${graph.hits.length} 条，未检索原文；要找路径、错误码或标识符请用 soul_grep。` }),
                   ...(indexed ? { indexed: { added: indexed.added, remaining: indexed.remaining } } : {}),
                   ...(external ? { external } : {}),
                 }
@@ -1012,6 +1138,21 @@ export function apply(ctx, input = {}) {
                 : { started: false, reason: 'no_divergence',
                     note: '没有当前分歧，也没有达到支持度阈值的经验簇' }
             }
+          }
+          if (['soul_recall', 'soul_grep', 'soul_expand'].includes(definition.name) && value && !value.error) {
+            const sid = String(session.id)
+            const state = lookupState(sid)
+            let rendered = JSON.stringify(value)
+            const cost = Buffer.byteLength(rendered)
+            if (state.bytes + cost > MAX_LOOKUP_BYTES) {
+              value = { error: 'retrieval_bytes_exhausted', used: state.bytes, limit: MAX_LOOKUP_BYTES,
+                note: '本次结果会把本轮的检索字节预算用超，已丢弃。用已有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
+              state.bytes = MAX_LOOKUP_BYTES
+              rendered = JSON.stringify(value)
+            } else {
+              state.bytes += cost
+            }
+            return { text: rendered }
           }
           return { text: JSON.stringify(value) }
         },

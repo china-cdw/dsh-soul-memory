@@ -65,10 +65,12 @@ function runScan(text, scan, initialOpen) {
       }
       continue;
     }
-    // 孤立的 </private>：没有开标签可配，最可能是上一个分片开了口。按「私密段从这里开始」
-    // 处理，一直摘到文末——宁可多摘一段，也不把用户标注过的内容留在盘上。
-    start = from;
-    depth = 1;
+    // 孤立的 </private> 没有开标签可配，无法判断私密段从哪里开始；前后都不可信。
+    // 按「宁可多摘」把从当前位置到文末整段隐藏，避免把前缀或标签后的内容误当公开。
+    // 只有调用方明确处于 open 状态（上一个分片未闭合）时，上面的 depth>0 分支才会保留尾部。
+    last = text.length;
+    removed += 1;
+    break;
   }
   if (depth > 0) {
     out += text.slice(last, start);

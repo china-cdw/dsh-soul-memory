@@ -6,7 +6,7 @@ import { segment } from './span-index.js'
 import { piiKinds, PII_LABELS } from './memory/pii.js'
 import { memoryPath } from './memory/util.js'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
 export const MAX_SPANS_PER_SCOPE = 20000
@@ -31,9 +31,11 @@ const parseJson = (value, fallback) => {
  * - `ledger` is append-only: every adoption must be explainable after the fact.
  */
 export class Store {
-  constructor(path, { now = Date.now, maxNodes = 500 } = {}) {
+  constructor(path, { now = Date.now, maxNodes = 500, spanRetentionDays = 0, externalRetentionDays = 0 } = {}) {
     this.path = path
     this.now = now
+    this.spanRetentionDays = spanRetentionDays
+    this.externalRetentionDays = externalRetentionDays
     // The configured cap, so the automatic prune after every write honours `memory.maxNodes`
     // instead of a hard-coded 500 that only `/mem prune` could override.
     this.maxNodes = maxNodes
@@ -226,7 +228,8 @@ export class Store {
           text TEXT NOT NULL,
           bytes INTEGER NOT NULL,
           sensitive INTEGER NOT NULL DEFAULT 0,
-          sensitive_reason TEXT);
+          sensitive_reason TEXT,
+          created INTEGER NOT NULL DEFAULT 0);
         CREATE UNIQUE INDEX IF NOT EXISTS span_hash ON span(scope, hash);
         CREATE INDEX IF NOT EXISTS span_seq ON span(scope, session, seq);
         CREATE TABLE IF NOT EXISTS span_meta(
@@ -259,6 +262,11 @@ export class Store {
         if (!columns('node').includes('sensitive_reason')) this.db.exec('ALTER TABLE node ADD COLUMN sensitive_reason TEXT')
         if (!columns('span').includes('sensitive')) this.db.exec('ALTER TABLE span ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0')
         if (!columns('span').includes('sensitive_reason')) this.db.exec('ALTER TABLE span ADD COLUMN sensitive_reason TEXT')
+        const addedCreated = !columns('span').includes('created')
+        if (addedCreated) this.db.exec('ALTER TABLE span ADD COLUMN created INTEGER NOT NULL DEFAULT 0')
+        this.db.exec('CREATE INDEX IF NOT EXISTS span_created ON span(scope, created)')
+        // 只在刚补列时回填：老行没有写入时间，按升级时点补齐，避免保留期把历史一次清空。
+        if (addedCreated) this.db.prepare('UPDATE span SET created=? WHERE created=0').run(this.now())
 
         if (version < 3) this.scrubObservationData()
         // v7: spans used to be stored verbatim. Redact them in place rather than dropping the
@@ -947,11 +955,11 @@ export class Store {
     if (!rows?.length) return 0
     let added = 0
     this.tx(() => {
-      const insert = this.db.prepare('INSERT OR IGNORE INTO span(scope,session,seq,kind,hash,text,bytes,sensitive,sensitive_reason) VALUES (?,?,?,?,?,?,?,?,?)')
+      const insert = this.db.prepare('INSERT OR IGNORE INTO span(scope,session,seq,kind,hash,text,bytes,sensitive,sensitive_reason,created) VALUES (?,?,?,?,?,?,?,?,?,?)')
       const index = this.db.prepare('INSERT INTO span_fts(rowid, text, scope, session, seq) VALUES (?,?,?,?,?)')
       for (const row of rows) {
         const result = insert.run(scope, session, row.seq, String(row.kind ?? ''), row.hash, row.text, Buffer.byteLength(row.text),
-          row.sensitive ? 1 : 0, row.sensitiveReason ?? null)
+          row.sensitive ? 1 : 0, row.sensitiveReason ?? null, Number(row.created ?? this.now()))
         if (!result.changes) continue
         // rowid ties the FTS row to the span row, so a result can carry its session and seq
         // without a second lookup — and without the seq collision two sessions would cause.
@@ -967,13 +975,28 @@ export class Store {
    * Keep the span index bounded per project. Oldest rows go first (id is insertion order);
    * watermarks are left alone, so a pruned span is gone for good rather than re-ingested.
    */
-  pruneSpans(scope, limit = MAX_SPANS_PER_SCOPE) {
+  pruneSpans(scope, limit = MAX_SPANS_PER_SCOPE, options = {}) {
+    const retentionDays = options.retentionDays ?? this.spanRetentionDays ?? 0
+    const externalRetentionDays = options.externalRetentionDays ?? this.externalRetentionDays ?? 0
+    const now = options.now ?? this.now()
+    let removed = 0
+    const drop = (days, external) => {
+      if (!(days > 0)) return
+      const cutoff = now - Math.max(0, Number(days)) * 86400000
+      const shape = external ? "session LIKE '%:%'" : "session NOT LIKE '%:%'"
+      const where = `scope=? AND created>0 AND created<? AND ${shape}`
+      this.db.prepare(`DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE ${where})`).run(scope, cutoff)
+      removed += this.db.prepare(`DELETE FROM span WHERE ${where}`).run(scope, cutoff).changes ?? 0
+    }
+    drop(retentionDays, false)
+    drop(externalRetentionDays, true)
     const n = this.db.prepare('SELECT COUNT(*) n FROM span WHERE scope=?').get(scope)?.n ?? 0
-    if (n <= limit) return 0
+    if (n <= limit) return removed
     const cutoff = this.db.prepare('SELECT id FROM span WHERE scope=? ORDER BY id DESC LIMIT 1 OFFSET ?').get(scope, limit)?.id
-    if (cutoff === undefined) return 0
+    if (cutoff === undefined) return removed
     this.db.prepare('DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE scope=? AND id<=?)').run(scope, cutoff)
-    return this.db.prepare('DELETE FROM span WHERE scope=? AND id<=?').run(scope, cutoff).changes ?? 0
+    removed += this.db.prepare('DELETE FROM span WHERE scope=? AND id<=?').run(scope, cutoff).changes ?? 0
+    return removed
   }
 
   spanWatermark(scope, session) {
@@ -1007,15 +1030,45 @@ export class Store {
   }
 
   /** Substring fallback for queries the tokenizer cannot express (paths, mixed scripts). */
-  findSpans(scope, needle, limit, { external = null } = {}) {
+  findSpans(scope, needle, limit, { external = null, session = null, offset = 0 } = {}) {
     const text = String(needle ?? '')
     // 空串会匹配全表；`_` 是 LIKE 的单字符通配符，不转义会捞回一堆不相干的行。
     if (!text.trim()) return []
     const escaped = text.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
     const filter = external === true ? " AND session LIKE '%:%'"
       : external === false ? " AND session NOT LIKE '%:%'" : ''
-    return this.db.prepare(`SELECT seq, session, text, sensitive, sensitive_reason FROM span WHERE scope=? AND text LIKE ? ESCAPE '\\'${filter} ORDER BY seq DESC LIMIT ?`)
-      .all(scope, `%${escaped}%`, limit)
+    const scoped = session ? ' AND session=?' : ''
+    const params = [scope, `%${escaped}%`]
+    if (session) params.push(session)
+    params.push(Math.max(0, Math.floor(Number(limit) || 0)), Math.max(0, Math.floor(Number(offset) || 0)))
+    return this.db.prepare(`SELECT seq, session, text, sensitive, sensitive_reason FROM span WHERE scope=? AND text LIKE ? ESCAPE '\\'${filter}${scoped} ORDER BY seq DESC LIMIT ? OFFSET ?`)
+      .all(...params)
+  }
+
+  /** Count substring hits without materialising rows (grep countOnly / pagination). */
+  countSpans(scope, needle, { external = null, session = null } = {}) {
+    const text = String(needle ?? '')
+    if (!text.trim()) return 0
+    const escaped = text.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
+    const filter = external === true ? " AND session LIKE '%:%'"
+      : external === false ? " AND session NOT LIKE '%:%'" : ''
+    const scoped = session ? ' AND session=?' : ''
+    const params = [scope, `%${escaped}%`]
+    if (session) params.push(session)
+    return this.db.prepare(`SELECT COUNT(*) n FROM span WHERE scope=? AND text LIKE ? ESCAPE '\\'${filter}${scoped}`)
+      .get(...params)?.n ?? 0
+  }
+
+  /** Recent span rows for regex grep; the cap keeps one query bounded. */
+  scanSpans(scope, { external = null, session = null, limit = 5000 } = {}) {
+    const filter = external === true ? " AND session LIKE '%:%'"
+      : external === false ? " AND session NOT LIKE '%:%'" : ''
+    const scoped = session ? ' AND session=?' : ''
+    const params = [scope]
+    if (session) params.push(session)
+    params.push(Math.max(1, Math.floor(Number(limit) || 5000)))
+    return this.db.prepare(`SELECT seq, session, text, sensitive, sensitive_reason FROM span WHERE scope=?${filter}${scoped} ORDER BY id DESC LIMIT ?`)
+      .all(...params)
   }
 
   // -- watch ---------------------------------------------------------------

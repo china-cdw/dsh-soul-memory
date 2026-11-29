@@ -1,7 +1,8 @@
-import { hash, redact, terms as termSet } from './util.js'
+import { bounded, hash, redact, terms as termSet } from './util.js'
 import { densestWindow, textOfEvent } from './session-search.js'
 import { stripPrivate } from './memory/private.js'
 import { detectPii } from './memory/pii.js'
+import { egressText } from './memory/egress.js'
 
 /**
  * The addressable span index.
@@ -11,7 +12,7 @@ import { detectPii } from './memory/pii.js'
  *    whole history (measured: 300 ms per turn at 9k events when re-harvested in full);
  *  - de-duplicated by content hash: a session repeats the same output dozens of times and
  *    those copies crowded the top of every result;
- *  - complete: the index lives on disk, so the silent 12k-event scan cap is gone.
+ *  - complete: 索引在磁盘上，旧的 12k 事件扫描上限不再存在。
  */
 
 export const MAX_INGEST_PER_CALL = 4000
@@ -33,6 +34,15 @@ export const segment = text => String(text ?? '')
 
 /** A term as an FTS phrase, so a Chinese bigram requires adjacent characters. */
 const phrase = term => `"${String(term).replace(CJK, ch => ` ${ch} `).replaceAll('"', '').replace(/\s+/g, ' ').trim()}"`
+
+/**
+ * 查询里是否带“字面量”特征：路径、扩展名、下划线、错误码、版本号、全大写标识。
+ * 这类查询 FTS 分词后会被拆散，必须同时走 LIKE；只靠 BM25 会把精确行排到后面。
+ */
+const LITERAL_HINT = /[\/\\_.:@]|\d{2,}|\b[A-Z][A-Z0-9_]{2,}\b/
+export function looksLiteral(query) {
+  return LITERAL_HINT.test(String(query ?? '').trim())
+}
 
 /**
  * Bring the index up to date, catching up in batches until done or the time budget runs out.
@@ -79,63 +89,245 @@ export function ingest(store, scope, session, { max = MAX_INGEST_PER_CALL, budge
   return { added, watermark, total, remaining, session: sessionId }
 }
 
+/** Rank a merged row: exact literal first, then term coverage, then BM25. */
+function rankSpan(row, query, terms) {
+  const text = String(row.text ?? '').toLowerCase()
+  const needle = query.toLowerCase()
+  const exact = needle.length >= 2 && text.includes(needle)
+  let hits = 0
+  for (const term of terms) if (text.includes(String(term).toLowerCase())) hits += 1
+  const bm25 = -(Number(row.score) || 0)
+  return { exact, hits, score: (exact ? 100 : 0) + hits * 2 + bm25 }
+}
+
 /**
  * Search the index and return a bounded set of spans.
  *
- * FTS5 first (bm25 ranking), substring second for queries the tokenizer cannot express —
- * a Windows path is one "word" to FTS and a literal to LIKE.
- *
- * `currentSession` is the id of the conversation asking. A span from any other session —
- * an earlier DSH conversation, or another agent's transcript — must not be marked
- * `current`, because `soul_expand` can only reopen the current conversation: a seq from
- * else­where would read a different passage.
+ * FTS and LIKE run together. FTS handles wording; LIKE handles paths, versions and error
+ * codes the tokenizer cannot express. The old code only fell back to LIKE when FTS returned
+ * nothing, so one irrelevant FTS row could hide the exact literal line.
  */
 export function searchIndex(store, scope, query, { limit = 3, maxBytes = 4000, maxSpanBytes = 1200, currentSession = null, externalOnly = false } = {}) {
+  const rawQuery = String(query ?? '').trim()
   const coverage = store.spanCoverage(scope)
-  const terms = termSet(query)
-  if (!terms.length || !coverage.spans) return { spans: [], bytes: 0, coverage }
+  const terms = termSet(rawQuery)
+  const searched = { terms: terms.length, fts: 0, like: 0, mode: 'none', literal: looksLiteral(rawQuery) }
+  if (!rawQuery || !coverage.spans || (!terms.length && rawQuery.length < 2)) {
+    return { spans: [], bytes: 0, coverage, searched, note: coverage.spans ? '查询太短，未检索原文。' : '原文索引还是空的。' }
+  }
 
-  const match = terms.slice(0, 12).map(phrase).join(' OR ')
-  // Spans imported from another agent carry a `agent:session` id. The filter has to run
-  // inside the query (store.searchSpans `external`), not after LIMIT: otherwise local rows
-  // fill the window and an external-only search reports "nothing" while hits exist.
+  // External spans carry an `agent:session` id. The filter has to run inside the query,
+  // not after LIMIT: otherwise local rows fill the window and an external-only search
+  // reports "nothing" while hits exist.
   const external = externalOnly ? true : null
-  let rows = []
-  try { rows = store.searchSpans(scope, match, externalOnly ? limit * 8 : limit * 4, { external }) } catch { rows = [] }
-  if (!rows.length) rows = store.findSpans(scope, String(query ?? '').trim(), externalOnly ? limit * 8 : limit * 2, { external })
+  const want = externalOnly ? Math.max(limit * 8, 16) : Math.max(limit * 4, 8)
 
-  const needles = String(query ?? '').toLowerCase().split(/\s+/).filter(token => token.length >= 2)
+  const andMode = terms.length >= 3
+  const primary = terms.slice(0, 12).map(phrase).join(andMode ? ' AND ' : ' OR ')
+  let mode = andMode ? 'and' : 'or'
+  let ftsRows = []
+  if (primary) {
+    try { ftsRows = store.searchSpans(scope, primary, want, { external }) } catch { ftsRows = [] }
+    // 三个词以上先 AND；中文 bigram 常常 AND 不到，再退 OR，避免把整句当硬条件。
+    if (!ftsRows.length && andMode) {
+      mode = 'or'
+      try { ftsRows = store.searchSpans(scope, terms.slice(0, 12).map(phrase).join(' OR '), want, { external }) } catch { ftsRows = [] }
+    }
+  }
+  let likeRows = []
+  if (rawQuery.length >= 2) {
+    try { likeRows = store.findSpans(scope, rawQuery, want, { external }) } catch { likeRows = [] }
+  }
+  searched.fts = ftsRows.length
+  searched.like = likeRows.length
+  searched.mode = mode
+
+  // 合并两路结果。FTS 行带 bm25，LIKE 行没有；同一 (session,seq) 只留一次。
+  const merged = new Map()
+  for (const row of [...likeRows, ...ftsRows]) {
+    const key = `${row.session ?? ''}\u0000${row.seq}`
+    const previous = merged.get(key)
+    if (!previous || (previous.score === undefined && row.score !== undefined)) merged.set(key, row)
+  }
+  const ranked = [...merged.values()]
+    .map(row => ({ row, rank: rankSpan(row, rawQuery, terms) }))
+    .sort((a, b) => b.rank.score - a.rank.score || b.rank.hits - a.rank.hits || Number(b.row.seq) - Number(a.row.seq))
+
+  const needles = rawQuery.toLowerCase().split(/\s+/).filter(token => token.length >= 2)
   const spans = []
   let bytes = 0
-  for (const row of rows) {
+  for (const { row, rank } of ranked) {
     if (spans.length >= limit || bytes >= maxBytes) break
-    // 剩余预算不够一整段时，截到剩余长度收下，而不是 continue 把后面的命中全丢掉：
-    // 原来预算还剩一大半就提前结束，返回的段数比 maxBytes 允许的少很多。
-    const room = maxBytes - bytes
     const raw = String(row.text ?? '')
-    // 旧库里的 span 可能还没标记；查询时再识别一次，命中就整段遮蔽而不是丢掉这条，
-    // 否则模型会以为「没有这段历史」。遮蔽文本保留类别，说明为什么看不到正文。
-    const pii = row.sensitive ? null : detectPii(raw)
-    const reason = row.sensitive_reason || pii?.label || '敏感内容'
-    const text = (row.sensitive || pii)
-      ? '〔含' + reason + '，已隐藏〕'
-      : densestWindow(raw, Math.min(maxSpanBytes, Math.max(room, 80)), needles)
-    const price = Buffer.byteLength(text)
-    if (bytes + price > maxBytes) break
+    let text
+    if (row.sensitive) {
+      text = `〔含${row.sensitive_reason || '敏感内容'}，已隐藏〕`
+    } else {
+      // 出口再脱敏一次：旧 span、手工写入、以及私密段跨事件的残留都从这里挡住。
+      const full = egressText(raw)
+      if (full.hidden) {
+        text = full.text
+      } else {
+        const room = maxBytes - bytes
+        const window = densestWindow(full.text, Math.min(maxSpanBytes, Math.max(room, 80)), needles)
+        const safe = egressText(window)
+        text = safe.text
+      }
+    }
+    if (!text) continue
+    let price = Buffer.byteLength(text)
+    if (bytes + price > maxBytes) {
+      const room = maxBytes - bytes
+      if (room < 80) break
+      text = bounded(text, room)
+      price = Buffer.byteLength(text)
+    }
     spans.push({
       seq: row.seq,
       // A hit from an earlier session is labelled as such: the model must know it cannot
-      // expand it, only read what is quoted here. An external hit is never "current",
-      // even when the caller asked only for external rows.
+      // expand it, only read what is quoted here. An external hit is never "current".
       session: row.session ?? null,
       current: externalOnly ? false : (currentSession !== null && row.session === currentSession),
-      // FTS5's bm25 is negative and smaller-is-better; flipping it makes every score in the
-      // response read the same way (larger is more relevant), so a 0 fallback no longer looks
-      // better than a real -4.2 hit.
-      score: Math.round(-(Number(row.score) || 0) * 1000) / 1000,
+      exact: rank.exact,
+      score: Math.round(rank.score * 1000) / 1000,
       text,
     })
     bytes += price
   }
-  return { spans, bytes, coverage }
+
+  const note = spans.length
+    ? undefined
+    : `已检索 ${coverage.spans} 条原文，命中 0 条；这不等于没发生过，可以换字面量或放宽查询再试。`
+  return { spans, bytes, coverage, searched, note }
+}
+
+/** 一段命中行前后保留 context 个字符；offset 是原文中的字节位置，供 soul_expand 定位。 */
+function snippetAround(text, at, length, context) {
+  const start = Math.max(0, at - context)
+  const end = Math.min(text.length, at + length + context)
+  const body = bounded(text.slice(start, end), 600)
+  return {
+    text: (start > 0 ? '…' : '') + body + (end < text.length ? '…' : ''),
+    offset: Buffer.byteLength(text.slice(0, start)),
+  }
+}
+
+/**
+ * 精确检索：只返回 seq/session/命中行片段，不返回大段正文。正文用 soul_expand 再取。
+ *
+ * - 字面量走 LIKE + countSpans，适合路径、错误码、版本号；
+ * - regex=true 时扫描最近 5000 条 span（scanSpans 有上限），并明确报告 truncated；
+ * - countOnly 只数总数，仍然消耗调用预算（否则可以无限探测存在性）。
+ */
+export function grepSpans(store, scope, query, {
+  target = 'project', session = null, currentSession = null, regex = false, limit = 3, context = 80,
+  countOnly = false, cursor = 0, externalOnly = false, maxBytes = 2000,
+} = {}) {
+  const rawQuery = String(query ?? '').trim()
+  if (rawQuery.length < 2) return { error: 'query_too_short', note: '查询至少需要 2 个字符。' }
+  if (rawQuery.length > 200) return { error: 'query_too_long', note: '查询最多 200 个字符，请缩小范围。' }
+
+  const external = externalOnly || target === 'external' ? true : (target === 'session' ? false : null)
+  const onlySession = target === 'session' ? String(session ?? '') : null
+  if (target === 'session' && !onlySession) return { error: 'no_session', note: 'session 范围缺少会话 id。' }
+  const coverage = store.spanCoverage(scope)
+
+  let re = null
+  if (regex) {
+    try { re = new RegExp(rawQuery, 'i') } catch (error) {
+      return { error: 'invalid_regex', note: String(error?.message ?? error) }
+    }
+  }
+
+  const lowered = rawQuery.toLowerCase()
+  let total = 0
+  let scanned = 0
+  let scanTruncated = false
+  let hits = []
+  if (re) {
+    const rows = store.scanSpans(scope, { external, session: onlySession, limit: 5000 })
+    scanned = rows.length
+    scanTruncated = rows.length >= 5000
+    for (const row of rows) {
+      const match = re.exec(String(row.text ?? ''))
+      if (match) hits.push({ row, index: match.index, length: Math.max(1, match[0].length) })
+    }
+    total = hits.length
+  } else {
+    total = store.countSpans(scope, rawQuery, { external, session: onlySession })
+    const rows = store.findSpans(scope, rawQuery, limit + 1, { external, session: onlySession, offset: cursor })
+    hits = rows.map(row => {
+      const at = String(row.text ?? '').toLowerCase().indexOf(lowered)
+      return { row, index: at >= 0 ? at : 0, length: rawQuery.length }
+    })
+  }
+
+  const page = re ? hits.slice(cursor, cursor + limit + 1) : hits
+  const matches = []
+  let bytes = 0
+  for (const hit of page) {
+    if (matches.length >= limit) break
+    const raw = String(hit.row.text ?? '')
+    let snippet
+    let offset = 0
+    if (hit.row.sensitive) {
+      snippet = `〔含${hit.row.sensitive_reason || '敏感内容'}，已隐藏〕`
+    } else {
+      const safe = egressText(raw)
+      if (safe.hidden) {
+        snippet = safe.text
+      } else {
+        // 命中下标必须在脱敏后的文本上重算：private 段被摘掉后，原文下标会错位。
+        let at = hit.index
+        let span = hit.length
+        if (re) {
+          const match = re.exec(safe.text)
+          if (!match) snippet = '〔命中位于私密段，已隐藏〕'
+          else { at = match.index; span = Math.max(1, match[0].length) }
+        } else {
+          at = safe.text.toLowerCase().indexOf(lowered)
+          if (at < 0) snippet = '〔命中位于私密段，已隐藏〕'
+        }
+        if (!snippet) {
+          const part = snippetAround(safe.text, at, span, context)
+          snippet = part.text
+          offset = part.offset
+        }
+      }
+    }
+    if (!snippet) continue
+    let price = Buffer.byteLength(snippet)
+    if (bytes + price > maxBytes && matches.length) break
+    if (bytes + price > maxBytes) {
+      snippet = bounded(snippet, maxBytes)
+      price = Buffer.byteLength(snippet)
+    }
+    matches.push({
+      seq: hit.row.seq,
+      session: hit.row.session ?? null,
+      current: currentSession !== null && hit.row.session === currentSession,
+      offset,
+      snippet,
+    })
+    bytes += price
+  }
+
+  const next = !countOnly && total > cursor + matches.length ? cursor + matches.length : null
+  const note = total
+    ? undefined
+    : `已检索 ${scanned || coverage.spans} 条原文，命中 0 条；这不等于没发生过。`
+  return {
+    query: rawQuery,
+    mode: re ? 'regex' : 'literal',
+    scope: target,
+    count: countOnly ? total : matches.length,
+    total,
+    scanned: re ? scanned : undefined,
+    truncated: scanTruncated || undefined,
+    matches: countOnly ? undefined : matches,
+    bytes: countOnly ? 0 : bytes,
+    next,
+    coverage,
+    note,
+  }
 }
