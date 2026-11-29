@@ -23,6 +23,7 @@ import { MODE_LABELS, SESSION_MODES, listModes, modeOf, setMode } from './sessio
 import { atomicWrite, memoryPath, withFileLock } from './memory/util.js';
 import { readDreamingState, writeDreamingState, withDreamingRunLock } from './dreaming.js';
 import { readTurns } from './turnlog.js';
+import { redactEvidenceMeta } from './evidence.js';
 import { BAND_LABELS, scoreText } from './weighting.js';
 import { TOPIC_LABELS, TOPICS, normalizeTopic, topicOf } from './topics.js';
 import { GUARD_HEADER, TOKEN_HEADER, WRITE_TOKEN, guard, isLoopbackHost, requireToken, sendJson } from './memory/web-guard.js';
@@ -668,7 +669,8 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
         const meta = match ? match[1] : '';
         const bodyText = match ? text.slice(match[0].length) : text;
         if (action === 'read') {
-          return sendJson(res, 200, { ok: true, id, meta, body: bodyText.replace(/^\r?\n/, ''), deleted: /^deleted:\s*true/m.test(meta) });
+          const sensitive = /^sensitive:\s*true/m.test(meta);
+          return sendJson(res, 200, { ok: true, id, meta: sensitive ? redactEvidenceMeta(meta) : meta, body: bodyText.replace(/^\r?\n/, ''), deleted: /^deleted:\s*true/m.test(meta) });
         }
         if (action === 'save') {
           if (typeof body.body.bodyText !== 'string') return sendJson(res, 400, { error: 'save 需要 bodyText' });

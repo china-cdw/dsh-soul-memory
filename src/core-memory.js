@@ -37,6 +37,8 @@ import {
   PRESETS,
 } from './persona.js';
 import { abandonQuestion, closeQuestion, listQuestions, openQuestion, questionLine, touchQuestion } from './questions.js';
+import { checklistSummary, initChecklist, setChecklistItem } from './checklists.js';
+import { EVIDENCE_PRIORITIES, evidenceBrief, evidenceLines, normalizeEvidenceList } from './evidence.js';
 import { registerCodingRules } from './coding.js';
 import { readUiSettings, uiSettingsPath } from './ui-settings.js';
 import { MODE_LABELS, SESSION_MODES, modeOf, setMode } from './session-modes.js';
@@ -127,6 +129,13 @@ function parseNoteFile(text) {
         catch { delete out.meta.sources; }
       }
       if (typeof out.meta.seq === 'string' && /^\d+$/.test(out.meta.seq)) out.meta.seq = Number(out.meta.seq);
+      if (typeof out.meta.evidence === 'string') {
+        try {
+          const items = JSON.parse(out.meta.evidence);
+          if (Array.isArray(items)) out.meta.evidence = items;
+          else delete out.meta.evidence;
+        } catch { delete out.meta.evidence; }
+      }
     }
   }
   return out;
@@ -199,6 +208,8 @@ function noteFileText(meta, content) {
     (meta.supersededBy ? 'supersededBy: ' + meta.supersededBy + '\n' : '') +
     (meta.sensitive ? 'sensitive: true\n' : '') +
     (meta.sensitive && meta.sensitiveReason ? 'sensitiveReason: ' + meta.sensitiveReason + '\n' : '') +
+    (meta.scope ? 'scope: ' + meta.scope + '\n' : '') +
+    (Array.isArray(meta.evidence) && meta.evidence.length ? 'evidence: ' + JSON.stringify(meta.evidence) + '\n' : '') +
     (meta.sources ? 'sources: ' + JSON.stringify(meta.sources) + '\n' : '') +
     '---\n\n' + content + '\n';
 }
@@ -415,6 +426,8 @@ async function rebuildIndexLocked({ persist = true } = {}) {
         ...(parsed.meta.supersededBy ? { supersededBy: parsed.meta.supersededBy } : {}),
         ...(parsed.meta.sensitive === 'true' ? { sensitive: true } : {}),
         ...(parsed.meta.sensitive === 'true' && parsed.meta.sensitiveReason ? { sensitiveReason: parsed.meta.sensitiveReason } : {}),
+        ...(parsed.meta.scope ? { scope: parsed.meta.scope } : {}),
+        ...(Array.isArray(parsed.meta.evidence) && parsed.meta.evidence.length ? { evidence: parsed.meta.evidence } : {}),
       });
     } catch { /* 跳过无法解析的文件 */ }
   }
@@ -501,7 +514,11 @@ async function reconcileIndexLocked() {
         if (parsed.meta.sensitiveReason) next.sensitiveReason = parsed.meta.sensitiveReason
       }
       delete next.missing
-      const same = ['title', 'created', 'updated', 'size', 'supersededBy', 'sensitive', 'sensitiveReason', 'missing']
+      delete next.scope
+      delete next.evidence
+      if (parsed.meta.scope) next.scope = parsed.meta.scope
+      if (Array.isArray(parsed.meta.evidence) && parsed.meta.evidence.length) next.evidence = parsed.meta.evidence
+      const same = ['title', 'created', 'updated', 'size', 'supersededBy', 'sensitive', 'sensitiveReason', 'missing', 'scope', 'evidence']
         .every((key) => JSON.stringify(prev[key]) === JSON.stringify(next[key]))
         && JSON.stringify(prev.tags || []) === JSON.stringify(next.tags || [])
       if (!same) { byId.set(id, next); changed = true }
@@ -787,21 +804,24 @@ async function writeNote(args, exec = null) {
       .map((t) => t.trim().replace(/,/g, ' ').replace(/\s+/g, ' ').trim())
       .filter(Boolean)
     : [];
+  const evidence = normalizeEvidenceList(args.evidence);
+  const evidenceText = evidence.map((item) => [item.path, item.locator, item.quote].filter(Boolean).join(' ')).join('\n');
   const force = args.force === true;
   const supersedes = typeof args.supersedes === 'string' ? normalizeRef(args.supersedes) : '';
-  const guard = checkGuard(title + '\n' + content);
+  const guard = checkGuard(title + '\n' + content + '\n' + evidenceText);
   if (guard.kind === 'reject') {
     return failMessage('E_GUARD', '拒绝保存：内容命中守卫规则（私钥或凭据形状），未落盘。请删掉敏感片段后重试。');
   }
   // 医疗场景的个人信息与凭据走两套判断，但落到同一个「敏感」标记：正文照常保存，
   // 不进系统提示、检索时只露标题；只有显式 memory_read 才看得到正文。
-  const pii = detectPii(title + '\n' + content);
+  const pii = detectPii(title + '\n' + content + '\n' + evidenceText);
   const sensitive = guard.kind === 'sensitive' || Boolean(pii);
   const sensitiveReason = pii ? pii.label : (sensitive ? '凭据' : '');
   const sources = await fingerprintPaths(args.paths);
   // 记下这条记忆从哪个会话、哪个事件序号写出来：以后能 soul_expand 回看原文，
   // 而不是只留一句脱离上下文的结论。
   const session = typeof args.session === 'string' ? args.session.trim() : String(exec?.agent?.session?.id ?? '').trim();
+  const scope = exec?.agent?.session?.header?.cwd ? projectScope(exec.agent.session) : '';
   const seq = Number.isInteger(args.seq) ? args.seq : (session ? sessionSeqOf(session) : null);
   try {
     return await enqueue(() => withLockedIndex(async (existing) => {
@@ -834,6 +854,8 @@ async function writeNote(args, exec = null) {
         id, title, tags, topic, created: now, updated: now, size: 0,
         ...(sensitive ? { sensitive: true, ...(sensitiveReason ? { sensitiveReason } : {}) } : {}),
         ...(sources.length ? { sources } : {}),
+        ...(scope ? { scope } : {}),
+        ...(evidence.length ? { evidence } : {}),
         ...(session ? { session } : {}),
         ...(Number.isInteger(seq) ? { seq } : {}),
       };
@@ -850,6 +872,7 @@ async function writeNote(args, exec = null) {
       }
       sectionCache = null;
       return { notes, value: '已保存归档记忆 [' + id + '] ' + title + (tags.length ? ' #' + tags.join(' #') : '') + '。已进入索引，所有会话可见。' +
+        (evidence.length ? '\n已绑定 ' + evidence.length + ' 条证据（memory_read 可见位置）。' : '') +
         (superseded ? '\n旧条目 [' + target.id + '] ' + target.title + ' 已标记为「已被 ' + id + ' 取代」。' : '') +
         (sensitive ? '\n注意：内容疑似包含' + (pii ? pii.label : '凭据') + '，已标记为敏感——不会进入系统提示，检索时只显示标题。' : '') };
     }));
@@ -897,8 +920,9 @@ async function searchNotes(args, graphSearch, agent, bridge) {
         const flags = (hit.note.supersededBy ? '（已被 [' + hit.note.supersededBy + '] 取代）' : '') +
           (hit.note.sensitive ? '（敏感内容已隐藏）' : '');
         const body = hit.note.sensitive ? '（正文含敏感信息（凭据或个人信息），已隐藏；确需查看用 memory_read ' + hit.note.id + '）' : makeSnippet(hit.bodyText, query);
+        const evidence = evidenceBrief(hit.note.evidence, { sensitive: hit.note.sensitive === true });
         return '[' + hit.note.id + '] ' + hit.note.title + '（' + (hit.note.created || '').slice(0, 10) + '）' + flags + '\n  ' +
-          body + '\n  读取：memory_read ' + hit.note.id;
+          body + (evidence ? '\n  证据：' + evidence : '') + '\n  读取：memory_read ' + hit.note.id;
       });
       sections.push('【归档记忆】找到 ' + scored.length + ' 条（显示前 ' + shown.length + ' 条）：\n\n' + lines.join('\n\n'));
     }
@@ -970,12 +994,14 @@ async function readNote(ref) {
       } catch { state = '已缺失'; }
       sourceLines.push('- ' + src.path + '：' + state);
     }
+    const evidence = evidenceLines(parsed.meta.evidence, { sensitive: note.sensitive === true || parsed.meta.sensitive === 'true' });
     let out = '[' + note.id + '] ' + note.title +
       (note.supersededBy ? '（已被 [' + note.supersededBy + '] 取代）' : '') +
       (note.sensitive ? '（敏感内容）' : '') +
       '\n创建：' + note.created + ((note.tags && note.tags.length) ? '\n标签：' + note.tags.join(', ') : '') +
       (note.session ? '\n来源会话：' + note.session + (Number.isInteger(note.seq) ? ' #' + note.seq + '（可 soul_expand 回看原文）' : '') : '') +
-      (sourceLines.length ? '\n来源：\n' + sourceLines.join('\n') : '') + '\n\n' +
+      (sourceLines.length ? '\n来源：\n' + sourceLines.join('\n') : '') +
+      (evidence.length ? '\n证据：\n' + evidence.join('\n') : '') + '\n\n' +
       (note.sensitive ? '（此条被标记为敏感（' + (note.sensitiveReason || '凭据或个人信息') + '），正文默认隐藏；下面是显式读取内容）\n\n' : '') + parsed.body;
     if (out.length > 8000) out = truncateWithFences(out, 8000) + '\n…（内容过长已截断）';
     return out;
@@ -1008,6 +1034,7 @@ async function listNotes(args) {
       '- [' + n.id + '] ' + n.title + ((n.tags && n.tags.length) ? '  #' + n.tags.join(' #') : '') +
       (n.supersededBy ? '（已被 [' + n.supersededBy + '] 取代）' : '') +
       (n.sensitive ? '（敏感）' : '') +
+      (Array.isArray(n.evidence) && n.evidence.length ? '（证据 ' + n.evidence.length + '）' : '') +
       (n.missing ? '（文件缺失）' : '') +
       '（' + (n.created || '').slice(0, 10) + '）' +
       ' · ' + BAND_LABELS[w.band] + ' ' + w.score.toFixed(2) + (w.reasons.length ? '：' + w.reasons.join('/') : '')
@@ -1183,7 +1210,7 @@ async function editCore(args, exec = null) {
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
-async function brief(graphStats, agent, bridge, graphNodes, questions = false, reviewSummary = null) {
+async function brief(graphStats, agent, bridge, graphNodes, questions = false, reviewSummary = null, checklists = false) {
   try {
     const core = readFileLoose(corePath());
     const notes = await loadIndex();
@@ -1211,6 +1238,12 @@ async function brief(graphStats, agent, bridge, graphNodes, questions = false, r
           lines.push('- 未闭合问题：' + open.length + ' 条' + (idle > 0 ? '（最久 ' + idle + ' 天没动）' : '') + '（用 memory_question list 查看；不进入系统提示）');
         }
       } catch (e) { degraded.push('问题账本 ' + why(e)); }
+    }
+    if (checklists && session) {
+      try {
+        const spec = await checklistSummary(projectScope(session));
+        if (spec.total) lines.push('- 交付规格：' + spec.done + '/' + spec.total + ' 已核（用 memory_checklist list 看未核项）');
+      } catch (e) { degraded.push('交付规格清单 ' + why(e)); }
     }
     if (reviewSummary && session) {
       try {
@@ -1737,7 +1770,34 @@ async function questionTool(args = {}, exec = null) {
   } catch (e) { return failMessage('E_IO', '问题账本操作失败：' + errText(e)); }
 }
 
-export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, reviewSummary = null, questions = true, core = true } = {}) {
+async function checklistTool(args = {}, exec = null) {
+  const session = exec?.agent?.session;
+  if (!session) return failMessage('E_ARG', '拿不到当前会话，交付规格清单需要在会话里用。');
+  const scope = projectScope(session);
+  const action = typeof args.action === 'string' ? args.action : 'list';
+  try {
+    if (action === 'init') {
+      const result = await initChecklist(scope, { reset: args.reset === true });
+      return '已从模板初始化交付规格清单：共 ' + result.items.length + ' 项。用 memory_checklist check <id> 逐项核对。';
+    }
+    if (action === 'list') {
+      const spec = await checklistSummary(scope);
+      if (!spec.total) return '这个项目还没有清单。先 memory_checklist action=init 从模板初始化。';
+      const all = args.all === true;
+      const items = all ? spec.items : spec.items.filter((item) => !item.checked);
+      if (!items.length) return '交付规格已全部核对（' + spec.done + '/' + spec.total + '）。';
+      return (all ? '交付规格清单' : '未核交付规格') + '（已核 ' + spec.done + '/' + spec.total + '）：\n' +
+        items.map((item) => '- [' + (item.checked ? 'x' : ' ') + '] [' + item.id + '] ' + item.text).join('\n');
+    }
+    if (action !== 'check' && action !== 'uncheck') return failMessage('E_ARG', 'action 只能是 init / list / check / uncheck。');
+    const id = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!id) return failMessage('E_ARG', 'action=' + action + ' 需要提供清单项 id。');
+    await setChecklistItem(scope, id, action === 'check');
+    const spec = await checklistSummary(scope);
+    return (action === 'check' ? '已核 ' : '已取消 ') + '[' + id + ']（' + spec.done + '/' + spec.total + '）';
+  } catch (e) { return failMessage('E_ARG', '交付规格清单操作失败：' + errText(e)); }
+}
+export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, reviewSummary = null, questions = true, checklists = true, core = true } = {}) {
   const bridgeCfg = bridge && typeof bridge === 'object' ? bridge : null
   dreamingCfg = { ...DREAMING_DEFAULTS, ...(dreaming && typeof dreaming === 'object' ? dreaming : {}) };
   setDreamGenerator(generate);
@@ -1784,7 +1844,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     },
     {
       name: 'memory_write',
-      description: '保存一条归档记忆（episodic note），跨所有会话持久。适用：用户偏好/纠正、项目决策、环境事实、重要结论等未来会话可能需要的内容。内容要自包含（未来会话看不到当前对话）；正文里 <private>…</private> 段会被整段摘掉再保存。疑似重复时不会写入，会返回已有候选；确认要新增时带 force=true；若是修正某条旧记忆（而不是新增），带 supersedes=<旧 id>，旧条目会被标记为「已被取代」。',
+      description: '保存一条归档记忆（episodic note），跨所有会话持久。适用：用户偏好/纠正、项目决策、环境事实、重要结论等未来会话可能需要的内容。内容要自包含（未来会话看不到当前对话）；正文里 <private>…</private> 段会被整段摘掉再保存；需要写出处时用 evidence 绑定材料名/页码条款/短摘录。疑似重复时不会写入，会返回已有候选；确认要新增时带 force=true；若是修正某条旧记忆（而不是新增），带 supersedes=<旧 id>，旧条目会被标记为「已被取代」。',
       notes: '写入 <DSH home>/memory/notes/ 并更新索引；不调用模型、不花钱；来源会话与事件序号自动记录。',
       parameters: {
         type: 'object', additionalProperties: false,
@@ -1796,6 +1856,20 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
           force: { type: 'boolean', description: '已确认不是重复时传 true，跳过重复检查' },
           supersedes: { type: 'string', description: '可选：被这条新记忆取代的旧记忆 id（旧条目会被标记为已被取代，不删除）' },
           paths: { type: 'array', items: { type: 'string' }, description: '可选：这条记忆依据的文件路径；之后文件改了，memory_read 会提示「已过时」' },
+          evidence: {
+            type: 'array',
+            description: '可选：1–8 条证据位置，只存文档名/页码条款/不超过 200 字的短摘录；绝对路径只留文件名',
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: {
+                path: { type: 'string', description: '材料名或相对路径（必填）' },
+                locator: { type: 'string', description: '页码/章节/条款，如“第 3 页 2.1 条”' },
+                quote: { type: 'string', description: '短摘录，不超过 200 字；不要整段粘贴' },
+                priority: { type: 'string', enum: EVIDENCE_PRIORITIES, description: 'confirmation=厂家确认函 / manual=说明书 / contract=合同 / negotiation=磋商文件 / other=其他' },
+              },
+              required: ['path'],
+            },
+          },
           session: { type: 'string', description: '可选：来源会话 id；不传时自动取当前会话' },
           seq: { type: 'integer', description: '可选：来源事件序号；不传时自动取当前会话最新序号' },
         },
@@ -1873,7 +1947,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
       description: '一次返回记忆索引与体检：核心记忆大小、归档目录（最近 8 条的标题/标签/日期/主题）、回复风格、快照、会话图谱规模与分级。判断"我记住了什么"时先调它，不要逐个工具试；它给的是目录，细节再用 memory_read。',
       notes: '只读；返回的是索引不是正文（正文从不自动注入）；不调用模型、不花钱。',
       parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
-      execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, questions, reviewSummary),
+      execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, questions, reviewSummary, checklists),
     },
     {
       name: 'memory_doctor',
@@ -2100,6 +2174,22 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
         required: ['action'],
       },
       execute: (args, exec) => questionTool(args, exec),
+    }] : []),
+    ...(checklists ? [{
+      name: 'memory_checklist',
+      description: '交付规格核对清单：按项目记下磋商文件的硬性交付要求（连续页码、胶装成册、一正二副等），逐项核对。action=init 从模板初始化；list 看全部与已核数；check/uncheck 按 id 勾选。它只记核对进度，不做自动合规判定。',
+      notes: '写入 <DSH home>/memory/CHECKLISTS.jsonl（按 scope 隔离）；模板读 <DSH home>/memory/CHECKLISTS.template.json，没有模板时用内置 5 项；不进入系统提示；不调用模型、不花钱；memory.checklists=false 时不注册本工具、也不建文件。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['init', 'list', 'check', 'uncheck'], description: 'init=从模板初始化；list=看清单；check=标记已核；uncheck=取消已核' },
+          id: { type: 'string', description: 'action=check/uncheck：清单项 id（如 c1）' },
+          reset: { type: 'boolean', description: 'action=init：已有清单时是否按模板重建，默认 false' },
+          all: { type: 'boolean', description: 'action=list：true 时连已核项一起列，默认只列未核项' },
+        },
+        required: ['action'],
+      },
+      execute: (args, exec) => checklistTool(args, exec),
     }] : []),
   ];
 

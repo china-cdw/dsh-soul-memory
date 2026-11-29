@@ -1,5 +1,14 @@
 # 变更日志
 
+## 0.4.24
+
+- 归档笔记支持结构化证据位置（N-1）：`memory_write` 新增 `evidence`（1–8 条），每条记材料名/相对路径、页码章节条款、≤200 字短摘录和优先级（厂家确认函/说明书/合同/磋商文件/其他）。证据写在笔记 front-matter，不新增 SQLite 表，schema 仍为 10，升级不迁移。
+- 证据写盘前先摘 `<private>` 段再打码凭据；绝对路径、`file://` 与含 `..` 的路径只保留文件名，避免把本机目录带进可提交文件。`memory_read` 显示位置与摘录，`memory_search` 与 `memory_list` 显示位置/条数，导出脚本按当前项目 scope 带出笔记与证据。
+- 敏感笔记的证据摘录与正文同等处理：`memory_read`、`memory_search`、Markdown 导出只留证据位置，摘录替换为「〔摘录已隐藏（敏感）〕」；`/notes` 路由返回的 front-matter 由 `redactEvidenceMeta` 摘掉 quote，避免旁路泄漏。`source=correction` 的语义不变。
+- 新增交付规格核对清单 `memory_checklist`（N-2）：`init` 从模板初始化，`list` 默认只看未核项，`check` / `uncheck` 逐项勾选。账本写 `$DSH_HOME/memory/CHECKLISTS.jsonl`，按项目 scope 隔离；模板在 `$DSH_HOME/memory/CHECKLISTS.template.json`，支持数组或 `{ items: [...] }`，没有模板时用内置 5 项。
+- 清单不进入普通记忆注入：空清单时 `memory_brief` 与 0.4.23 逐字一致；有清单时只多一行「交付规格 N/M 已核」。`memory.checklists: false` 关掉后不注册工具、不建文件。清单文本写入前同样先摘 `<private>` 再打码。
+- 测试：新增证据与清单回归 13 项（证据写入/读取/检索/路径清洗、敏感摘录遮蔽、导出、路由遮蔽、空清单、初始化与勾选、scope 隔离、模板清洗、错误 id、关闭开关），共 347 项。反向验证：去掉证据脱敏、敏感摘录遮蔽、清单 scope 过滤、清单关闭开关，对应用例分别变红。
+
 ## 0.4.23
 
 - 新增独立只读导出脚本 `scripts/export-memory-md.mjs`（G-6 轻量版）：不注册工具，不增加每轮固定 token；只读打开 SQLite，导出节点、边与问题账本，按 kind 与 id 自己补稳定排序，不依赖 `ORDER BY w DESC` 的返回顺序。

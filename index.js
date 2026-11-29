@@ -110,6 +110,8 @@ export function settings(input = {}) {
       staleConstraintDays: integer(input.memory?.staleConstraintDays, 90, 0, 3650, 'memory.staleConstraintDays'),
       // 未闭合问题账本：默认开。关掉时不注册 memory_question，也不建 QUESTIONS.jsonl。
       questions: boolean(input.memory?.questions, true, 'memory.questions'),
+      // 交付规格清单：默认开。关掉时不注册 memory_checklist，也不建 CHECKLISTS.jsonl。
+      checklists: boolean(input.memory?.checklists, true, 'memory.checklists'),
       maxNodes: integer(input.memory?.maxNodes, 500, 50, 5000, 'memory.maxNodes'),
       verifyArtifacts: boolean(input.memory?.verifyArtifacts, true, 'memory.verifyArtifacts'),
       // Off by default, deliberately: it changes what the model sees every turn, and a
@@ -328,6 +330,7 @@ export function apply(ctx, input = {}) {
   registerCoreMemory(ctx, {
     core: config.memory.enabled,
     questions: config.memory.questions,
+    checklists: config.memory.checklists,
     coding: config.coding,
     lessons: config.lessons,
     codegraph: config.codegraph,
