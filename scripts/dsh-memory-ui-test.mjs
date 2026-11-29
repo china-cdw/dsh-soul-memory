@@ -15,6 +15,7 @@ import {
   normalizeUiSettings, validateUiPatch, readUiSettings, writeUiSettings, uiSettingsPath,
 } from '../src/ui-settings.js';
 import { registerSoulUiRoutes } from '../src/ui-routes.js';
+import { conflictCandidates } from '../src/review-queue.js';
 import { loadWriteToken } from '../src/memory/web-guard.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -111,14 +112,16 @@ try {
   // 与 index.js 接线方式一致：webServer 是可选的注入服务，回调参数才是带它的 ctx。
   ctx.inject(['webServer'], (c) => { registerSoulUiRoutes(c, { store: null }) });
 
-  await s.test('注册十条 exact 路由', () => {
+  await s.test('注册十二条 exact 路由', () => {
     const paths = routes.map((r) => r.path).sort();
     assert.deepEqual(paths, [
+      '/dsh-soul-memory/aliases',
       '/dsh-soul-memory/backup',
       '/dsh-soul-memory/dreaming',
       '/dsh-soul-memory/memories',
       '/dsh-soul-memory/notes',
       '/dsh-soul-memory/pending',
+      '/dsh-soul-memory/review',
       '/dsh-soul-memory/rules',
       '/dsh-soul-memory/session',
       '/dsh-soul-memory/state',
@@ -145,6 +148,86 @@ try {
     assert.deepEqual(note.tags, ['alpha', 'beta']);
     assert.equal(note.sensitive, true);
     assert.equal(note.deleted, false);
+  });
+
+  const reviewRoute = routes.find((r) => r.path.endsWith('/review'));
+  const aliasesRoute = routes.find((r) => r.path.endsWith('/aliases'));
+
+  await s.test('GET review 列出 front-matter 标记的待复核笔记', async () => {
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const dir = join(home.dir, 'memory', 'notes');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'review-demo.md'),
+      '---\nid: review-demo\ntitle: 复核样例\ncreated: 2026-11-16T10:00:00.000Z\nupdated: 2026-11-17T10:00:00.000Z\nsensitive: true\nsensitiveReason: 历史标记（请复核）\n---\n\nBODY_SECRET_SHOULD_NOT_LEAK\n',
+      'utf8');
+    writeFileSync(join(home.dir, 'memory', 'index.json'), JSON.stringify({
+      version: 1,
+      notes: [{ id: 'review-demo', title: '复核样例', scope: '', created: '2026-11-16T10:00:00.000Z', updated: '2026-11-17T10:00:00.000Z' }],
+    }), 'utf8');
+    const { res, json } = await hit(reviewRoute, fakeReq());
+    assert.equal(res.statusCode, 200);
+    const item = (json.sensitive || []).find((x) => x.id === 'review-demo');
+    assert.ok(item, '没有列出只改 front-matter 的敏感笔记');
+    assert.equal(item.kind, 'note');
+    assert.equal(item.reason, '历史标记（请复核）');
+    assert.equal(item.scopeLabel, '历史笔记');
+    assert.ok(!res.body.includes('BODY_SECRET_SHOULD_NOT_LEAK'), '复核队列带出了正文');
+  });
+
+  await s.test('POST review 确认后从队列消失，不取消敏感标记', async () => {
+    // 写令牌由模块加载时签发；这里先走一次 GET state，和浏览器实际拿 token 的路径一致。
+    const probe = await hit(routes.find((r) => r.path.endsWith('/state')), fakeReq());
+    writeToken = probe.json.token;
+    const { res, json } = await hit(reviewRoute, fakeReq({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'confirm-sensitive', id: 'review-demo', kind: 'note' }),
+    }));
+    assert.equal(res.statusCode, 200);
+    assert.equal(json.confirmed, 1);
+    const after = await hit(reviewRoute, fakeReq());
+    assert.equal((after.json.sensitive || []).filter((x) => x.id === 'review-demo').length, 0);
+    const note = readFileSync(join(home.dir, 'memory', 'notes', 'review-demo.md'), 'utf8');
+    assert.ok(note.includes('sensitive: true'), '确认复核改掉了敏感标记');
+  });
+
+  await s.test('别名表能增删，文件落在 memory/ALIASES.json', async () => {
+    const empty = await hit(aliasesRoute, fakeReq());
+    assert.equal(empty.res.statusCode, 200);
+    assert.deepEqual(empty.json.groups, []);
+    const added = await hit(aliasesRoute, fakeReq({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'add', canonical: '电压', aliases: ['电位差', '电压值'] }),
+    }));
+    assert.equal(added.res.statusCode, 200);
+    assert.equal(added.json.groups.length, 1);
+    assert.equal(added.json.groups[0].canonical, '电压');
+    assert.deepEqual(added.json.groups[0].aliases, ['电位差', '电压值']);
+    assert.ok(readFileSync(join(home.dir, 'memory', 'ALIASES.json'), 'utf8').includes('电位差'));
+    const removed = await hit(aliasesRoute, fakeReq({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', canonical: '电压' }),
+    }));
+    assert.equal(removed.res.statusCode, 200);
+    assert.deepEqual(removed.json.groups, []);
+  });
+
+  await s.test('冲突候选跨项目扫描，只给 id 与原因', () => {
+    const nodes = [
+      { id: 'a1', kind: 'constraint', terms: ['电压', '220'], claim: '电压 220', valid_to: null, state: 'active' },
+      { id: 'b2', kind: 'constraint', terms: ['电压', '220'], claim: '电压 110', valid_to: null, state: 'active' },
+    ];
+    const fakeStore = {
+      db: { prepare() { return { all() { return [{ scope: 'project:abcdef12' }] } } } },
+      activeNodes() { return nodes },
+    };
+    const list = conflictCandidates(fakeStore);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].reason, '数值不同');
+    assert.equal(list[0].scopeLabel, '项目 abcdef');
+    assert.ok(!('claim' in list[0]), '冲突候选带出了正文');
   });
 
   const stateRoute = routes.find((r) => r.path.endsWith('/state'));
@@ -183,11 +266,11 @@ try {
     writeToken = json.token;
   });
 
-  await s.test('八个写接口缺令牌一律 403', async () => {
+  await s.test('十个写接口缺令牌一律 403', async () => {
     const saved = writeToken;
     writeToken = '';
     try {
-      for (const name of ['/ui', '/pending', '/tier', '/rules', '/dreaming', '/backup', '/notes', '/session']) {
+      for (const name of ['/ui', '/pending', '/tier', '/rules', '/dreaming', '/backup', '/notes', '/session', '/review', '/aliases']) {
         const route = routes.find((r) => r.path.endsWith(name));
         assert.ok(route, '缺少路由：' + name);
         const { res } = await hit(route, fakeReq({

@@ -1,15 +1,24 @@
 // dsh-soul-memory — 灵魂记忆设置页的 Host 接口
 //
 // 设置页是浏览器里的 React 组件，不能直接读文件；它通过同源 fetch 调这里。
-// 三条路由（前缀 /dsh-soul-memory）：
-//   GET  /dsh-soul-memory/state   一次取全：界面设置、待批、规则、风格、分级
-//   POST /dsh-soul-memory/ui      改形态 / 称呼
-//   POST /dsh-soul-memory/pending 批准 / 拒绝待批规则
+// 十二条路由（前缀 /dsh-soul-memory）：
+//   GET  /state      一次取全：界面设置、待批、规则、风格、分级、体检
+//   POST /ui         改形态 / 称呼 / 静默 / 暂停写记忆 / 规则预算
+//   POST /pending    批准 / 拒绝 / 编辑待批规则
+//   POST /rules      删除 / 编辑已生效规则
+//   POST /tier       分级回收：预演 / 执行 / 恢复
+//   POST /dreaming   开 / 关闲时整理
+//   POST /backup     导出 / 列出 / 恢复记忆备份
+//   GET  /memories   记忆内容快照
+//   POST /notes      读 / 保存 / 删除单条归档笔记
+//   GET+POST /session 读 / 切本会话记忆开关
+//   GET+POST /review 敏感待复核与冲突候选；确认保留标记
+//   GET+POST /aliases 别名表增删查
 // 风格（PERSONA.md）有自己的 /dsh-soul-memory/persona 路由，这里不重复实现。
 //
 // 安全模型与 persona 路由保持一致：只接受本机回环 Host、同源 Origin、
 // 自定义请求头 x-dsh-soul-memory: 1，POST 必须是 application/json。
-// 三条各自独立检查——少一条都会留下 CSRF / DNS rebinding 的口子。
+// 每条路由各自独立检查——少一条都会留下 CSRF / DNS rebinding 的口子。
 import { readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -25,6 +34,9 @@ import { readDreamingState, writeDreamingState, withDreamingRunLock } from './dr
 import { readTurns } from './turnlog.js';
 import { redactEvidenceMeta } from './evidence.js';
 import { noteIsSensitive } from './note-sensitivity.js';
+import { readAliases, addAlias, removeAlias } from './memory/aliases.js';
+import { confirmReview } from './sensitive-review.js';
+import { reviewSnapshot } from './review-queue.js';
 import { BAND_LABELS, scoreText } from './weighting.js';
 import { TOPIC_LABELS, TOPICS, normalizeTopic, topicOf } from './topics.js';
 import { GUARD_HEADER, TOKEN_HEADER, WRITE_TOKEN, guard, isLoopbackHost, requireToken, sendJson } from './memory/web-guard.js';
@@ -720,6 +732,87 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
         sendJson(res, 200, await memoriesOf());
       } catch (error) {
         console.error('dsh-soul-memory: 读取记忆内容失败', error);
+        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
+      }
+    },
+  }));
+
+  // GET/POST /dsh-soul-memory/review —— 敏感待复核与冲突候选；确认只表示“保留标记”，不洗白。
+  disposers.push(route({
+    kind: 'exact',
+    path: PREFIX + 'review',
+    async handler(req, res) {
+      try {
+        if (!guard(req, res, req.method === 'POST')) return;
+        if (req.method === 'GET') {
+          return sendJson(res, 200, await reviewSnapshot(store));
+        }
+        if (req.method !== 'POST') return sendJson(res, 405, { error: '该接口只支持 GET / POST' });
+        if (!requireToken(req, res)) return;
+        const body = await readJsonBody(req);
+        if (body.error) return sendJson(res, 400, { error: '请求体读取失败' });
+        if (body.tooLarge) return sendJson(res, 413, { error: '请求体过大' });
+        if (!body.body) return sendJson(res, 400, { error: '请求体必须是 JSON 对象' });
+        const action = String(body.body.action ?? '').trim();
+        if (action !== 'confirm-sensitive') return sendJson(res, 400, { error: 'action 只能是 confirm-sensitive' });
+        const id = String(body.body.id ?? '').trim();
+        if (!/^[A-Za-z0-9._-]+$/.test(id)) return sendJson(res, 400, { error: 'id 不合法' });
+        const kind = body.body.kind === 'note' || body.body.kind === 'node' ? body.body.kind : '';
+        const snapshot = await reviewSnapshot(store);
+        const target = snapshot.sensitive.find((item) => item.id === id && (!kind || item.kind === kind));
+        if (!target) return sendJson(res, 404, { error: '待复核队列里没有这条内容' });
+        await confirmReview(target.scope, { id: target.id, kind: target.kind, reason: '在设置页确认保留敏感标记' });
+        try {
+          store?.log?.({
+            scope: target.scope || null,
+            action: 'memory/sensitive-confirm',
+            actor: 'user',
+            detail: { target: target.kind, id: target.id, via: 'settings' },
+          });
+        } catch { /* 审计失败不影响确认 */ }
+        const next = await reviewSnapshot(store);
+        return sendJson(res, 200, { ok: true, confirmed: 1, remaining: next.sensitive.length });
+      } catch (error) {
+        console.error('dsh-soul-memory: 复核接口失败', error);
+        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
+      }
+    },
+  }));
+
+  // GET/POST /dsh-soul-memory/aliases —— 全局别名表，不区分项目。
+  disposers.push(route({
+    kind: 'exact',
+    path: PREFIX + 'aliases',
+    async handler(req, res) {
+      try {
+        if (!guard(req, res, req.method === 'POST')) return;
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { groups: await readAliases() });
+        }
+        if (req.method !== 'POST') return sendJson(res, 405, { error: '该接口只支持 GET / POST' });
+        if (!requireToken(req, res)) return;
+        const body = await readJsonBody(req);
+        if (body.error) return sendJson(res, 400, { error: '请求体读取失败' });
+        if (body.tooLarge) return sendJson(res, 413, { error: '请求体过大' });
+        if (!body.body) return sendJson(res, 400, { error: '请求体必须是 JSON 对象' });
+        const action = String(body.body.action ?? '').trim();
+        const canonical = String(body.body.canonical ?? '').trim();
+        if (action === 'add') {
+          if (!canonical) return sendJson(res, 400, { error: 'canonical 必填' });
+          const source = Array.isArray(body.body.aliases)
+            ? body.body.aliases
+            : String(body.body.aliases ?? '').split(/[,，;；]/);
+          const list = source.map((item) => String(item ?? '').trim()).filter(Boolean);
+          if (!list.length) return sendJson(res, 400, { error: '至少写一个别名' });
+          return sendJson(res, 200, { groups: await addAlias(canonical, list) });
+        }
+        if (action === 'remove') {
+          if (!canonical) return sendJson(res, 400, { error: 'canonical 必填' });
+          return sendJson(res, 200, { groups: await removeAlias(canonical) });
+        }
+        return sendJson(res, 400, { error: 'action 只能是 add / remove' });
+      } catch (error) {
+        console.error('dsh-soul-memory: 别名表操作失败', error);
         sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
       }
     },

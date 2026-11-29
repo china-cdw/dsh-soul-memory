@@ -1,7 +1,7 @@
 // dsh-soul-memory — 灵魂记忆（浏览器端）
 //
 // 一个设置页 + 两种常驻形态：
-//   设置 → 灵魂记忆        待批区 / 规则 / 称呼与风格 / 记忆分级
+//   设置 → 灵魂记忆        待批区 / 规则 / 称呼与风格 / 记忆分级 / 复核 / 别名
 //   输入框下方提示条       displayMode=inline 时，有待批规则才出现
 //   右侧面板 / 居中浮层     displayMode=sidebar / overlay 时常驻（shell.overlay）
 //
@@ -1732,6 +1732,233 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---------------------------------------------------------------- 复核与别名
+    function ReviewTab() {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [notice, setNotice] = useState(null)
+
+      const load = async (quiet) => {
+        if (!quiet) setBusy(true)
+        setError('')
+        try {
+          const res = await call('dsh-soul-memory/review')
+          setData({ sensitive: res.sensitive || [], conflicts: res.conflicts || [] })
+        } catch (err) {
+          setError(String(err.message || err))
+        } finally {
+          if (!quiet) setBusy(false)
+        }
+      }
+
+      useEffect(() => { load(false) }, [])
+
+      const confirm = async (item) => {
+        if (busy) return
+        setBusy(true)
+        setNotice(null)
+        try {
+          await call('dsh-soul-memory/review', { action: 'confirm-sensitive', id: item.id, kind: item.kind })
+          setNotice({ tone: 'ok', text: '已确认保留敏感标记；内容仍然遮蔽，不会重新进入注入。' })
+          await load(true)
+        } catch (err) {
+          setNotice({ tone: 'error', text: String(err.message || err) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      if (!data) {
+        return h('div', { className: 'dsm-card' },
+          h('h3', null, error ? '复核队列读不到' : '正在读取复核队列…'),
+          error ? h(Banner, { tone: 'error' }, error) : null,
+          error
+            ? h('div', { className: 'dsm-row', style: { marginTop: 12 } },
+              h(Button, { tone: 'primary', disabled: busy, onClick: () => load(false) }, busy ? '重试中…' : '重试'))
+            : null,
+        )
+      }
+
+      const sensitive = data.sensitive || []
+      const conflicts = data.conflicts || []
+      return h(React.Fragment, null,
+        h('div', { className: 'dsm-card' },
+          h('h3', null, '敏感待复核' + (sensitive.length ? '（' + sensitive.length + '）' : '')),
+          h('p', { className: 'dsm-hint' }, '只列原因里带「请复核」的笔记和图谱节点。确认只表示保留敏感标记，不会取消遮蔽，也不会把内容写回注入。'),
+          notice ? h('div', { style: { marginBottom: 12 } }, h(Banner, { tone: notice.tone }, notice.text)) : null,
+          error ? h('div', { style: { marginBottom: 12 } }, h(Banner, { tone: 'error' }, error)) : null,
+          sensitive.length
+            ? h('div', { className: 'dsm-rule-list' }, sensitive.map((item) => h('div', {
+              key: item.kind + ':' + item.id,
+              className: 'dsm-rule-row',
+            },
+            h('div', { className: 'dsm-rule-main' },
+              h('div', { className: 'dsm-rule-text' }, item.label || item.id),
+              h('div', { className: 'dsm-meta' },
+                (item.kind === 'note' ? '归档笔记' : '图谱节点') + ' · ' + (item.scopeLabel || '') + ' · ' + item.id),
+              h('div', { className: 'dsm-meta-soft', style: { marginTop: 4 } }, '原因：' + (item.reason || '（未写原因）')),
+            ),
+            h(Button, { tone: 'ghost', disabled: busy, onClick: () => confirm(item) }, '确认保留'),
+          )))
+            : h(Empty, null, '没有待复核的敏感内容。'),
+        ),
+        h('div', { className: 'dsm-card' },
+          h('h3', null, '冲突候选' + (conflicts.length ? '（' + conflicts.length + '）' : '')),
+          h('p', { className: 'dsm-hint' }, '同一项目、同一组键下数值不同或结论相反。这里只列候选，不会自动取代；要合并或作废，回对话里用 memory_write / memory_question 处理。'),
+          conflicts.length
+            ? h('div', { className: 'dsm-rule-list' }, conflicts.map((item) => h('div', {
+              key: item.a + ':' + item.b,
+              className: 'dsm-rule-row',
+            },
+            h('div', { className: 'dsm-rule-main' },
+              h('div', { className: 'dsm-rule-text' }, item.reason + ' · ' + item.kind),
+              h('div', { className: 'dsm-meta' }, item.scopeLabel || ''),
+              h('div', { className: 'dsm-meta-soft', style: { marginTop: 4, wordBreak: 'break-all' } }, '键：' + item.key),
+              h('div', { className: 'dsm-meta-soft', style: { marginTop: 2, wordBreak: 'break-all' } }, item.a + ' ↔ ' + item.b),
+            ),
+          )))
+            : h(Empty, null, '没有发现同键冲突的候选。'),
+        ),
+      )
+    }
+
+    function AliasesTab() {
+      const [groups, setGroups] = useState(null)
+      const [canonical, setCanonical] = useState('')
+      const [aliases, setAliases] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState(null)
+      const [confirming, setConfirming] = useState('')
+
+      const load = async () => {
+        setBusy(true)
+        setError('')
+        try {
+          const res = await call('dsh-soul-memory/aliases')
+          setGroups(res.groups || [])
+        } catch (err) {
+          setError(String(err.message || err))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      useEffect(() => { load() }, [])
+
+      const submit = async () => {
+        if (busy) return
+        const name = canonical.trim()
+        const list = aliases.split(/[,，;；]/).map((item) => item.trim()).filter(Boolean)
+        if (!name) {
+          setNotice({ tone: 'error', text: '先写规范词。' })
+          return
+        }
+        if (!list.length) {
+          setNotice({ tone: 'error', text: '至少写一个别名，用逗号分隔。' })
+          return
+        }
+        setBusy(true)
+        setNotice(null)
+        try {
+          const res = await call('dsh-soul-memory/aliases', { action: 'add', canonical: name, aliases: list })
+          setGroups(res.groups || [])
+          setCanonical('')
+          setAliases('')
+          setNotice({ tone: 'ok', text: '已保存；同一规范词再加别名会合并。' })
+        } catch (err) {
+          setNotice({ tone: 'error', text: String(err.message || err) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const remove = async (name) => {
+        if (busy) return
+        if (confirming !== name) {
+          setConfirming(name)
+          return
+        }
+        setBusy(true)
+        setNotice(null)
+        try {
+          const res = await call('dsh-soul-memory/aliases', { action: 'remove', canonical: name })
+          setGroups(res.groups || [])
+          setConfirming('')
+          setNotice({ tone: 'ok', text: '已删除「' + name + '」这组别名。' })
+        } catch (err) {
+          setNotice({ tone: 'error', text: String(err.message || err) })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      if (!groups) {
+        return h('div', { className: 'dsm-card' },
+          h('h3', null, error ? '别名表读不到' : '正在读取别名表…'),
+          error ? h(Banner, { tone: 'error' }, error) : null,
+          error
+            ? h('div', { className: 'dsm-row', style: { marginTop: 12 } },
+              h(Button, { tone: 'primary', disabled: busy, onClick: load }, busy ? '重试中…' : '重试'))
+            : null,
+        )
+      }
+
+      return h(React.Fragment, null,
+        h('div', { className: 'dsm-card' },
+          h('h3', null, '添加别名'),
+          h('p', { className: 'dsm-hint' }, '全局生效，不区分项目；只做一层扩展，不会改写已有记忆。例如规范词「电压」配别名「电位差、电压值」。'),
+          h('div', { className: 'dsm-field' },
+            h('label', { className: 'dsm-label' }, '规范词'),
+            h('input', {
+              className: 'dsm-input',
+              value: canonical,
+              maxLength: 120,
+              placeholder: '例如：电压',
+              onChange: (event) => setCanonical(event.target.value),
+              onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); submit() } },
+            }),
+          ),
+          h('div', { className: 'dsm-field' },
+            h('label', { className: 'dsm-label' }, '别名（逗号分隔）'),
+            h('input', {
+              className: 'dsm-input',
+              value: aliases,
+              maxLength: 500,
+              placeholder: '例如：电位差，电压值',
+              onChange: (event) => setAliases(event.target.value),
+              onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); submit() } },
+            }),
+          ),
+          h('div', { className: 'dsm-row' },
+            h(Button, { tone: 'primary', disabled: busy, onClick: submit }, busy ? '保存中…' : '保存别名'),
+            h('small', { className: 'dsm-meta-soft' }, '每组最多 40 个别名，每条最多 120 字'),
+          ),
+          notice ? h('div', { style: { marginTop: 12 } }, h(Banner, { tone: notice.tone }, notice.text)) : null,
+          error ? h('div', { style: { marginTop: 12 } }, h(Banner, { tone: 'error' }, error)) : null,
+        ),
+        h('div', { className: 'dsm-card' },
+          h('h3', null, '别名表' + (groups.length ? '（' + groups.length + '）' : '')),
+          h('p', { className: 'dsm-hint' }, '检索时会顺带匹配别名，并在结果里标「别名命中」。删除只影响以后，不改写旧记忆。'),
+          groups.length
+            ? h('div', { className: 'dsm-rule-list' }, groups.map((group) => h('div', {
+              key: group.canonical,
+              className: 'dsm-rule-row',
+            },
+            h('div', { className: 'dsm-rule-main' },
+              h('div', { className: 'dsm-rule-text' }, group.canonical),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 } },
+                (group.aliases || []).map((alias) => h('span', { key: alias, className: 'dsm-topic' }, alias))),
+            ),
+            h(Button, { tone: 'ghost', disabled: busy, onClick: () => remove(group.canonical) },
+              confirming === group.canonical ? '确认删除' : '删除'),
+          )))
+            : h(Empty, null, '还没有别名组。'),
+        ),
+      )
+    }
+
     // ---------------------------------------------------------------- 设置页
     const TABS = [
       { id: 'pending', name: '待批区' },
@@ -1740,6 +1967,8 @@ window.__ModuleLoader__.load({
       { id: 'rules', name: '编码规范' },
       { id: 'identity', name: '称呼与风格' },
       { id: 'tiers', name: '记忆分级' },
+      { id: 'review', name: '复核' },
+      { id: 'aliases', name: '别名' },
     ]
 
     function SoulSection() {
@@ -1783,13 +2012,17 @@ window.__ModuleLoader__.load({
                 ? h(RulesTab, { data })
                 : tab === 'identity'
                   ? h(IdentityTab, { data, patchState: store.patchState })
-                  : h(TiersTab, { data })
+                  : tab === 'review'
+                    ? h(ReviewTab)
+                    : tab === 'aliases'
+                      ? h(AliasesTab)
+                      : h(TiersTab, { data })
 
       return h('div', { className: 'dsm-root dsm-page' },
         h('div', { className: 'dsm-head' },
           h('div', null,
             h('h1', { className: 'dsm-h1' }, '灵魂记忆'),
-            h('p', { className: 'dsm-sub' }, '待批规则、全局规则、称呼与回复风格、记忆分级。'),
+            h('p', { className: 'dsm-sub' }, '待批规则、全局规则、称呼与回复风格、记忆分级、敏感复核与别名。'),
           ),
           h(Button, { tone: 'ghost', disabled: refreshing, onClick: refreshNow }, refreshing ? '刷新中…' : '刷新'),
         ),

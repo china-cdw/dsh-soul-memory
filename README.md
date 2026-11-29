@@ -67,6 +67,7 @@ dsh plugin --profile desktop add "$PWD"
 - **疑似冲突只看不改**：`memory_conflicts` 用确定性规则（结构键 + 数值/相反结论）列候选对，只给 id 与原因，**不自动取代、不改 `supersedes` / `valid_to`**；是否取代由人核对后决定。`memory.conflicts: false` 可关掉。
 - **敏感复核有队列**：`memory_sensitive pending` 列带「请复核」原因的条目，`confirm` 确认保留并写审计账（`$DSH_HOME/memory/SENSITIVE_REVIEWS.jsonl`）；确认不会把标记洗白，撤销仍走 `unsensitive`。
 - **别名扩检索**：`memory_aliases` 维护术语/型号/厂商/英文名的别名表（`$DSH_HOME/memory/ALIASES.json`）；检索只做一层扩展并标注「别名命中」，别名命中**不算原文证据**，表坏时自动回落空表。`memory.aliases: false` 可关掉。
+- **复核与别名有设置界面**：设置页新增「复核」和「别名」两个页签：前者列敏感待复核与冲突候选，只能确认保留标记，不会洗白或自动取代；后者增删查别名表。页面只显示标题、原因、id 和规则名，不显示正文。
 - **离线体检报告**：`node scripts/memory-report.mjs --db <evolve.sqlite> --scope <scope> --out <文件>` 只读输出节点/边、分级、孤儿、重复候选、冷记忆、过期约束、待复核敏感与未闭合问题的统计；不注册工具、不增加每轮 token、不含正文。可用 `--stale-days` 调过期口径。
 - **上线前自动备份**：`npm run gate -- --home <DSH_HOME> --source <源码目录> --installed <安装副本>` 先备份源码、安装副本、可读记忆文件与全部图谱库（SQLite `VACUUM INTO`），逐文件校验 sha256 与 `integrity_check`；加 `--deploy` 才同步安装副本，校验不过就不同步。回滚说明写在备份目录的 `manifest.json`。
 
@@ -259,7 +260,7 @@ dsh plugin --profile desktop add "$PWD"
 - 响应带 `Cache-Control: no-store`，风格属于个人数据，不缓存。
 ### 灵魂记忆设置页
 
-设置页里的「灵魂记忆」由 `client.js` 注册到宿主设置页的插槽（slot），一共六个页签：待批区、记忆内容、记忆流、规则、称呼与风格、记忆分级（「记忆内容」和「记忆流」共用 `/memories` 与 `/notes` 两条路由：一个按主题筛，一个按天倒序看）。数据来自同源 `fetch` 的六条路由（同样只在宿主提供 `webServer` 时注册，基础安全模型与 `/persona` 一致：回环 Host、Origin 同源、`x-dsh-soul-memory: 1` 头）：
+设置页里的「灵魂记忆」由 `client.js` 注册到宿主设置页的插槽（slot），一共八个页签：待批区、记忆内容、记忆流、规则、称呼与风格、记忆分级、复核、别名（「记忆内容」和「记忆流」共用 `/memories` 与 `/notes` 两条路由：一个按主题筛，一个按天倒序看；「复核」把敏感待复核和冲突候选放在一起，「别名」维护领域别名表）。数据来自同源 `fetch` 的十二条路由（同样只在宿主提供 `webServer` 时注册，基础安全模型与 `/persona` 一致：回环 Host、Origin 同源、`x-dsh-soul-memory: 1` 头）：
 
 | 路由 | 方法 | 作用 |
 | --- | --- | --- |
@@ -269,8 +270,14 @@ dsh plugin --profile desktop add "$PWD"
 | `/dsh-soul-memory/rules` | POST | `forget` 删规则、`edit` 改规则（正文 / 为什么 / 陷阱） |
 | `/dsh-soul-memory/tier` | POST | `preview` / `collect` / `restore` 分级回收 |
 | `/dsh-soul-memory/dreaming` | POST | 开 / 关闲时整理 |
+| `/dsh-soul-memory/backup` | POST | 导出 / 列出 / 恢复记忆备份 |
+| `/dsh-soul-memory/memories` | GET | 记忆内容快照（主题、分级、体检摘要） |
+| `/dsh-soul-memory/notes` | POST | 读 / 保存 / 删除单条归档笔记（敏感时摘录也遮蔽） |
+| `/dsh-soul-memory/session` | GET/POST | 读 / 切本会话记忆开关 |
+| `/dsh-soul-memory/review` | GET/POST | 敏感待复核与冲突候选；确认保留敏感标记 |
+| `/dsh-soul-memory/aliases` | GET/POST | 别名表增删查 |
 
-写操作额外要求 `x-dsh-soul-memory-token` 请求头：令牌由 `/state` 随机生成下发、只存在进程内存里（重启即换），缺失或错误返回 403。
+写操作额外要求 `x-dsh-soul-memory-token` 请求头：令牌由 `/state` 下发，持久化在 `$DSH_HOME/memory/.ui-token`（重启后仍可用），缺失或错误返回 403。
 
 工具失败时，返回文本末尾带机器可读后缀 `[err:CODE]`（例如 `[err:E_NOT_FOUND]`、`[err:E_GUARD]`）；注意宿主层仍把这类结果当作成功（`isError` 为 false），调用方要自己认出这个后缀，才能走失败分支。
 
@@ -454,7 +461,7 @@ node scripts/export-memory-md.mjs --help
 npm test          # 全部自检脚本；任何一项失败即非零退出
 ```
 
-自检脚本随包发布在 `scripts/` 下：核心层 111 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 23 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 378 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
+自检脚本随包发布在 `scripts/` 下：核心层 111 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 27 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 382 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
 
 ---
 
