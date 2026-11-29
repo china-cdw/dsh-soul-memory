@@ -1183,7 +1183,7 @@ async function editCore(args, exec = null) {
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
-async function brief(graphStats, agent, bridge, graphNodes, questions = false) {
+async function brief(graphStats, agent, bridge, graphNodes, questions = false, reviewSummary = null) {
   try {
     const core = readFileLoose(corePath());
     const notes = await loadIndex();
@@ -1200,9 +1200,27 @@ async function brief(graphStats, agent, bridge, graphNodes, questions = false) {
     if (cwd) lines.push('- 当前项目：' + projectName(cwd) + '（' + projectScope(session) + '）');
     if (questions && session) {
       try {
-        const open = await listQuestions(projectScope(session));
-        if (open.length) lines.push('- 未闭合问题：' + open.length + ' 条（用 memory_question list 查看；不进入系统提示）');
+        const open = await listQuestions(projectScope(session), { limit: 1000 });
+        if (open.length) {
+          let oldest = Infinity;
+          for (const item of open) {
+            const at = Date.parse(item.lastTouch);
+            if (Number.isFinite(at) && at < oldest) oldest = at;
+          }
+          const idle = Number.isFinite(oldest) ? Math.max(0, Math.floor((Date.now() - oldest) / 86400000)) : 0;
+          lines.push('- 未闭合问题：' + open.length + ' 条' + (idle > 0 ? '（最久 ' + idle + ' 天没动）' : '') + '（用 memory_question list 查看；不进入系统提示）');
+        }
       } catch (e) { degraded.push('问题账本 ' + why(e)); }
+    }
+    if (reviewSummary && session) {
+      try {
+        const review = await reviewSummary(agent);
+        if (review && review.count > 0) {
+          const at = Number(review.earliest);
+          const day = at > 0 && at < 8.64e15 ? new Date(at).toISOString().slice(0, 10) : '';
+          lines.push('- 待复核：' + review.count + ' 条约束可能已过期' + (day ? '（最早记录于 ' + day + '）' : '') + '；用 memory_search 查内容，memory_write 更新');
+        }
+      } catch (e) { degraded.push('复核清单 ' + why(e)); }
     }
     lines.push('- 核心 MEMORY.md：' + (core === null ? '缺失' : core.length + ' 字符 / ' + parseCoreSections(core).sections.length + ' 个分节') +
       (core && core.length > CORE_BUDGET ? '，已超建议的 ' + CORE_BUDGET + ' 字，注入时会被截断' : ''));
@@ -1719,7 +1737,7 @@ async function questionTool(args = {}, exec = null) {
   } catch (e) { return failMessage('E_IO', '问题账本操作失败：' + errText(e)); }
 }
 
-export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, questions = true, core = true } = {}) {
+export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, reviewSummary = null, questions = true, core = true } = {}) {
   const bridgeCfg = bridge && typeof bridge === 'object' ? bridge : null
   dreamingCfg = { ...DREAMING_DEFAULTS, ...(dreaming && typeof dreaming === 'object' ? dreaming : {}) };
   setDreamGenerator(generate);
@@ -1855,7 +1873,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
       description: '一次返回记忆索引与体检：核心记忆大小、归档目录（最近 8 条的标题/标签/日期/主题）、回复风格、快照、会话图谱规模与分级。判断"我记住了什么"时先调它，不要逐个工具试；它给的是目录，细节再用 memory_read。',
       notes: '只读；返回的是索引不是正文（正文从不自动注入）；不调用模型、不花钱。',
       parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
-      execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, questions),
+      execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, questions, reviewSummary),
     },
     {
       name: 'memory_doctor',

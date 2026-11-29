@@ -364,6 +364,27 @@ export function apply(ctx, input = {}) {
       if (!scope) return null
       try { return memoryView(store, scope, { now: Date.now() }).list } catch { return null }
     },
+    // 复核清单按「注入候选池」口径：200 条、kindFirst，与 projectionText 同一批候选，
+    // 只报条数与最早记录日；不返回正文，明细仍走 memory_search。
+    reviewSummary: async agent => {
+      if (!config.memory.enabled || !store || !config.memory.staleConstraintDays) return null
+      const scope = scopeForAgent(agent)
+      if (!scope) return null
+      try {
+        const cutoff = Date.now() - config.memory.staleConstraintDays * 86400000
+        const pool = store.activeNodes(scope, 200, { kindFirst: true })
+        let count = 0
+        let earliest = 0
+        for (const node of pool) {
+          if (node.kind !== 'constraint' || node.sensitive) continue
+          const at = Number(node.recorded_at)
+          if (!(at > 0) || at > cutoff) continue
+          count += 1
+          if (!earliest || at < earliest) earliest = at
+        }
+        return count ? { count, earliest } : null
+      } catch { return null }
+    },
     // 敏感清单只回标题类别，不回正文；撤销写库后再落一条审计，便于以后查「谁解的锁」。
     sensitiveNodes: async agent => {
       if (!config.memory.enabled || !store) return []

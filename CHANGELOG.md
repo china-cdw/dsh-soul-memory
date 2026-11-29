@@ -1,5 +1,12 @@
 # 变更日志
 
+## 0.4.23
+
+- 新增独立只读导出脚本 `scripts/export-memory-md.mjs`（G-6 轻量版）：不注册工具，不增加每轮固定 token；只读打开 SQLite，导出节点、边与问题账本，按 kind 与 id 自己补稳定排序，不依赖 `ORDER BY w DESC` 的返回顺序。
+- 导出边界：不包含任何 span 原文；敏感节点只写「〔敏感内容已隐藏〕」与原因，不写正文。问题文本复用已摘除 `<private>` 并打码的账本字段。默认写当前目录 `memory-export.md`，支持 `--db`、`--scope`、`--out`、`--label`。
+- `memory_brief` 增加一行「待复核 N 条约束可能已过期（最早记录于 YYYY-MM-DD）」（G-4a）：只从与注入相同的 200 条 `kindFirst` 候选池里取约束，不扫全库、不返回正文；`memory.staleConstraintDays=0` 或没有到期约束时不出现这一行。未闭合问题行另附「最久多少天没动」。
+- 测试：新增导出与复核回归 7 项（稳定排序、节点/边/问题、敏感遮蔽、无 span、命令行、brief 只多一行、空清单不出现），共 334 项。
+
 ## 0.4.22
 
 - 新增 `memory_question` 未闭合问题账本（G-1）：`open` 记下还没想完的事，`touch` 更新最后触碰，`close` 带结论闭合，`abandon` 带原因放弃，`list` 按最后触碰从新到旧看。账本写 `$DSH_HOME/memory/QUESTIONS.jsonl`，按项目 scope 隔离；读取时把事件折叠成当前状态，同一 id 只有未闭合时能继续改。

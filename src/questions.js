@@ -39,10 +39,10 @@ async function ensureDir() {
   await mkdir(dirname(questionsPath()), { recursive: true })
 }
 
-async function readEvents() {
+async function readEvents(file = questionsPath()) {
   let text
   try {
-    text = await readFile(questionsPath(), 'utf8')
+    text = await readFile(file, 'utf8')
   } catch (e) {
     if (e && e.code === 'ENOENT') return []
     throw e
@@ -101,11 +101,11 @@ export function foldQuestions(events) {
 }
 
 /** 当前 scope 下的问题；默认只返回未闭合，按最后触碰时间从新到旧。 */
-export async function listQuestions(scope, { all = false, limit = 20 } = {}) {
-  const list = foldQuestions(await readEvents())
+export async function listQuestions(scope, { all = false, limit = 20, file = questionsPath() } = {}) {
+  const list = foldQuestions(await readEvents(file))
     .filter((q) => q.scope === scope && (all || q.state === 'open'))
     .sort((a, b) => String(b.lastTouch).localeCompare(String(a.lastTouch)))
-  return list.slice(0, Math.max(1, Math.min(100, Number(limit) || 20)))
+  return list.slice(0, Math.max(1, Math.min(1000, Number(limit) || 20)))
 }
 
 export async function openQuestion({ scope, text, owner = '' }) {

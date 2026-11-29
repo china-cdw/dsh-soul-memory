@@ -44,6 +44,7 @@ dsh plugin --profile desktop add "$PWD"
 | 长会话被压缩后，旧过程细节消失 | 桥接 billion-context 的会话压缩摘要，只读检索 |
 | 不知道前几天到底在做什么 | 回合日志按天记一行「要了什么、写了什么、产物在哪」，`memory_journal` 直接读 |
 | 想换电脑或怕误删 | `memory_backup` 一键导出 JSON，导入默认只预演、写前自动快照 |
+| 想把记忆图谱给人看或提交 git | `node scripts/export-memory-md.mjs` 只读导出 Markdown；不含 span 原文，敏感节点正文隐藏 |
 | 在别的 AI 工具里干过的活找不回来 | `soul_recall source=external` 读 QClaw/OpenClaw 与 Claude Code 的对话转录，和本插件原文一起检索 |
 | 悬而未决的事散落在对话里，过几天就忘 | `memory_question` 单独记「还没想完的事」，默认不进系统提示，闭合时把结论写进归档 |
 
@@ -54,9 +55,10 @@ dsh plugin --profile desktop add "$PWD"
 - **只翻原文**（`soul_recall source=quote`）：跳过知识图谱，直接跨会话搜原始对话。
 - **回合日志**（`memory.turnLog`）：每轮只要有记忆写入，就在 `$DSH_HOME/memory/turns/YYYYMMDD.md` 记一行；闲聊不记。
 - **个人信息默认只标记**：身份证号、手机号、带标签的病历号/患者姓名在归档与图谱里标为敏感，正文照常保存，注入与检索只露标题；确需查看用 `memory_read`。不做全量打码，避免毁掉医疗材料。误标可用 `memory_sensitive` 的 `list` / `unsensitive` 按条撤销，撤销后重新进入注入与检索。
-- **过期约束会提醒**：超过 `memory.staleConstraintDays`（默认 90 天）的约束，注入时多一句「记录于 YYYY-MM-DD，可能已过期」；设 0 关闭。
+- **过期约束会提醒**：超过 `memory.staleConstraintDays`（默认 90 天）的约束，注入时多一句「记录于 YYYY-MM-DD，可能已过期」；设 0 关闭。`memory_brief` 另给一行「待复核 N 条」，只报条数与最早记录日，不返回正文。
 - **项目名看得见**：`memory_brief` 会显示当前项目的目录名和内部哈希，换目录后能一眼看出自己在哪里。
-- **未闭合问题有账可查**：等厂家回函、待复核结论这类「还没想完的事」用 `memory_question` 记，按项目隔离；它不参与普通记忆注入，只在 `memory_brief` 里报个条数。闭合时默认把结论写成归档笔记，放弃时只留原因、不写归档。`memory.questions: false` 可整个关掉（不注册工具、不建账本文件）。
+- **未闭合问题有账可查**：等厂家回函、待复核结论这类「还没想完的事」用 `memory_question` 记，按项目隔离；它不参与普通记忆注入，只在 `memory_brief` 里报个条数（有账本时附「最久多少天没动」）。闭合时默认把结论写成归档笔记，放弃时只留原因、不写归档。`memory.questions: false` 可整个关掉（不注册工具、不建账本文件）。
+- **图谱可导出 Markdown**：`node scripts/export-memory-md.mjs` 只读打开记忆库，按 kind/id 稳定排序导出节点、边与问题账本；不注册工具，不增加每轮固定 token；不包含 span 原文，敏感节点只露遮蔽和原因。默认写到当前目录的 `memory-export.md`，可用 `--db`、`--scope`、`--out` 指定。
 
 ## 为什么合成一个插件
 
@@ -427,13 +429,14 @@ node scripts/sync-upstream.mjs --from <dsh-soul 目录>  # 同步上游新版本
 node --check index.js
 node scripts/sync-upstream.mjs --check
 npm run preflight
+node scripts/export-memory-md.mjs --help
 ```
 
 ```bash
 npm test          # 全部自检脚本；任何一项失败即非零退出
 ```
 
-自检脚本随包发布在 `scripts/` 下：核心层 111 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 23 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项，共 327 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
+自检脚本随包发布在 `scripts/` 下：核心层 111 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 23 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项，共 334 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
 
 ---
 
