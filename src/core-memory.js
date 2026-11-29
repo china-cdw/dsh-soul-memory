@@ -36,6 +36,7 @@ import {
   MAX_CUSTOM_TEXT,
   PRESETS,
 } from './persona.js';
+import { abandonQuestion, closeQuestion, listQuestions, openQuestion, questionLine, touchQuestion } from './questions.js';
 import { registerCodingRules } from './coding.js';
 import { readUiSettings, uiSettingsPath } from './ui-settings.js';
 import { MODE_LABELS, SESSION_MODES, modeOf, setMode } from './session-modes.js';
@@ -1182,7 +1183,7 @@ async function editCore(args, exec = null) {
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
-async function brief(graphStats, agent, bridge, graphNodes) {
+async function brief(graphStats, agent, bridge, graphNodes, questions = false) {
   try {
     const core = readFileLoose(corePath());
     const notes = await loadIndex();
@@ -1197,6 +1198,12 @@ async function brief(graphStats, agent, bridge, graphNodes) {
     const session = agent?.session;
     const cwd = session?.header?.cwd;
     if (cwd) lines.push('- 当前项目：' + projectName(cwd) + '（' + projectScope(session) + '）');
+    if (questions && session) {
+      try {
+        const open = await listQuestions(projectScope(session));
+        if (open.length) lines.push('- 未闭合问题：' + open.length + ' 条（用 memory_question list 查看；不进入系统提示）');
+      } catch (e) { degraded.push('问题账本 ' + why(e)); }
+    }
     lines.push('- 核心 MEMORY.md：' + (core === null ? '缺失' : core.length + ' 字符 / ' + parseCoreSections(core).sections.length + ' 个分节') +
       (core && core.length > CORE_BUDGET ? '，已超建议的 ' + CORE_BUDGET + ' 字，注入时会被截断' : ''));
     const withTags = notes.filter((n) => n.tags && n.tags.length).length;
@@ -1655,7 +1662,64 @@ async function tierTool(args = {}, exec = null, hooks = {}) {
   } catch (e) { return failMessage('E_INTERNAL', errText(e)) }
 }
 
-export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, core = true } = {}) {
+async function questionTool(args = {}, exec = null) {
+  const session = exec?.agent?.session;
+  if (!session) return failMessage('E_ARG', '拿不到当前会话，问题账本需要在会话里用。');
+  const scope = projectScope(session);
+  const action = typeof args.action === 'string' ? args.action : 'list';
+  const id = typeof args.id === 'string' ? args.id.trim() : '';
+  try {
+    if (action === 'open') {
+      const text = typeof args.text === 'string' ? args.text.trim() : '';
+      if (!text) return failMessage('E_ARG', '开问题时 text 不能为空。');
+      const event = await openQuestion({ scope, text, owner: typeof args.owner === 'string' ? args.owner : '' });
+      return '已记下未闭合问题 [' + event.id + ']：' + event.text +
+        '\n后面用 memory_question touch / close / abandon 更新状态；它不会进入普通记忆注入。';
+    }
+    if (action === 'list') {
+      const all = args.all === true;
+      const limit = Number.isFinite(Number(args.limit)) ? Number(args.limit) : 20;
+      const list = await listQuestions(scope, { all, limit });
+      if (!list.length) return all ? '这个项目还没有记录过问题。' : '当前没有未闭合的问题。';
+      return (all ? '问题账本（含已闭合/已放弃）：' : '未闭合问题（按最后触碰时间）：') + '\n' +
+        list.map((q) => '- ' + questionLine(q)).join('\n');
+    }
+    if (!id) return failMessage('E_ARG', 'action=' + action + ' 需要提供 id。');
+    if (action === 'touch') {
+      await touchQuestion(scope, id);
+      return '已更新 [' + id + '] 的最后触碰时间。';
+    }
+    if (action === 'close') {
+      const conclusion = typeof args.conclusion === 'string' ? args.conclusion.trim() : '';
+      if (!conclusion) return failMessage('E_ARG', '闭合问题时 conclusion 不能为空。');
+      const target = (await listQuestions(scope, { all: true, limit: 100 })).find((q) => q.id === id);
+      const event = await closeQuestion(scope, id, conclusion);
+      let message = '已闭合 [' + id + ']：' + (target ? target.text : '') + '（' + event.at.slice(0, 10) + '）';
+      if (args.remember !== false) {
+        const title = '问题结论：' + String(target ? target.text : id).slice(0, 48);
+        const note = await writeNote({
+          title,
+          content: '问题：' + String(target ? target.text : id) + '\n结论：' + conclusion + '\n问题 id：' + id + '\n闭合时间：' + event.at,
+          tags: ['未闭合问题', '结论'],
+        }, exec);
+        const text = typeof note === 'string' ? note : (note && note.text) || '';
+        message += text.includes('已保存归档记忆')
+          ? '\n结论已写入归档：' + text
+          : '\n账本已闭合，但结论没有写入归档：' + text;
+      }
+      return message;
+    }
+    if (action === 'abandon') {
+      const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+      if (!reason) return failMessage('E_ARG', '放弃问题时要写一句 reason。');
+      await abandonQuestion(scope, id, reason);
+      return '已放弃 [' + id + ']：' + reason + '\n不写归档，账本保留痕迹。';
+    }
+    return failMessage('E_ARG', 'action 只能是 open / list / touch / close / abandon。');
+  } catch (e) { return failMessage('E_IO', '问题账本操作失败：' + errText(e)); }
+}
+
+export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, questions = true, core = true } = {}) {
   const bridgeCfg = bridge && typeof bridge === 'object' ? bridge : null
   dreamingCfg = { ...DREAMING_DEFAULTS, ...(dreaming && typeof dreaming === 'object' ? dreaming : {}) };
   setDreamGenerator(generate);
@@ -1791,7 +1855,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
       description: '一次返回记忆索引与体检：核心记忆大小、归档目录（最近 8 条的标题/标签/日期/主题）、回复风格、快照、会话图谱规模与分级。判断"我记住了什么"时先调它，不要逐个工具试；它给的是目录，细节再用 memory_read。',
       notes: '只读；返回的是索引不是正文（正文从不自动注入）；不调用模型、不花钱。',
       parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
-      execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes),
+      execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, questions),
     },
     {
       name: 'memory_doctor',
@@ -1998,6 +2062,27 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
       },
       execute: (args, exec) => dreamingTool(args, exec),
     },
+    ...(questions ? [{
+      name: 'memory_question',
+      description: '未闭合问题账本：管理「还没想完的事」（等厂家回函、待复核资质、等临床反馈），让它们有账可查，又不会被当成已成立的事实参与记忆注入。action=open 开一条；touch 表示还惦记着并更新最后触碰时间；close 附结论闭合，默认同时把结论写成归档笔记；abandon 附原因放弃（不写归档，账本留痕）；list 按最后触碰时间列未闭合问题，all=true 连已闭合/已放弃一起看。',
+      notes: '写入 <DSH home>/memory/QUESTIONS.jsonl（追加事件、按 scope 隔离）；不进入系统提示；不调用模型、不花钱；memory.questions=false 时不注册本工具、也不建账本文件。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['open', 'list', 'touch', 'close', 'abandon'], description: 'open=开一条；list=看清单；touch=更新最后触碰；close=带结论闭合；abandon=带原因放弃' },
+          text: { type: 'string', description: 'action=open：悬而未决的是什么' },
+          owner: { type: 'string', description: 'action=open：可选，负责人或等待对象' },
+          id: { type: 'string', description: 'action=touch/close/abandon：问题 id' },
+          conclusion: { type: 'string', description: 'action=close：结论' },
+          reason: { type: 'string', description: 'action=abandon：放弃原因' },
+          remember: { type: 'boolean', description: 'action=close：是否把结论写成归档笔记，默认 true' },
+          all: { type: 'boolean', description: 'action=list：true 时连已闭合/已放弃一起列，默认只看未闭合' },
+          limit: { type: 'integer', description: 'action=list：最多几条，默认 20' },
+        },
+        required: ['action'],
+      },
+      execute: (args, exec) => questionTool(args, exec),
+    }] : []),
   ];
 
   if (core) for (const def of defs) {

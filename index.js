@@ -108,6 +108,8 @@ export function settings(input = {}) {
       projectionBytes: integer(input.memory?.projectionBytes, 600, 160, 2000, 'memory.projectionBytes'),
       // 约束超过这个天数就在注入时标注「可能已过期」；0 关闭。
       staleConstraintDays: integer(input.memory?.staleConstraintDays, 90, 0, 3650, 'memory.staleConstraintDays'),
+      // 未闭合问题账本：默认开。关掉时不注册 memory_question，也不建 QUESTIONS.jsonl。
+      questions: boolean(input.memory?.questions, true, 'memory.questions'),
       maxNodes: integer(input.memory?.maxNodes, 500, 50, 5000, 'memory.maxNodes'),
       verifyArtifacts: boolean(input.memory?.verifyArtifacts, true, 'memory.verifyArtifacts'),
       // Off by default, deliberately: it changes what the model sees every turn, and a
@@ -325,6 +327,7 @@ export function apply(ctx, input = {}) {
 
   registerCoreMemory(ctx, {
     core: config.memory.enabled,
+    questions: config.memory.questions,
     coding: config.coding,
     lessons: config.lessons,
     codegraph: config.codegraph,
