@@ -15,6 +15,8 @@ import { projectScope, bounded, boolean, hash, integer, human, textBlocks, fail,
 import { MemoryBuffer, capture, projectionText, recall, neighbourhood, consolidate, recordLookup, recordHandoff, recordCorrection, mergeDuplicates, view, fileFingerprint, promoteTurn } from './src/memory.js'
 import { memoryView, explain, retire, restore, periphery } from './src/graph-memory.js'
 import { searchSession, expandRange, MAX_SEQ, validateExpandArgs } from './src/session-search.js'
+import { listLedgerSessions, readSessionLedger } from './src/ledger.js'
+import { readReindexReport, reindexFromLedger } from './src/reindex.js'
 import { grepSpans, ingest, looksLiteral, searchIndex } from './src/span-index.js'
 import { refreshExternal, externalCoverage } from './src/external-sessions.js'
 import { sizeReport, COMPONENTS } from './src/tree.js'
@@ -225,7 +227,7 @@ const tools = [
     name: 'soul_expand',
     description: '按 seq 范围取回当前会话的原文（默认 ≤2KB，上限 20KB）。范围只能用 soul_recall 返回的当前会话 seq，或单会话卡片的 [a-b]；跨会话卡片不给范围，因为 seq 只在各自会话里有意义。首次超预算被裁剪时，用返回的 resume.seq 加 offset=resume.offset 续读。不调用模型。',
     notes: '只读当前项目的会话原始日志；不调用模型、不花钱；超预算时按返回的 resume 续读。',
-    properties: { from: int('起始 seq', { minimum: 0, maximum: MAX_SEQ }), to: int('结束 seq', { minimum: 0, maximum: MAX_SEQ }), limit: int('可选：最多返回字节数，默认 2000，上限 20000', { minimum: 0, maximum: 20000 }), maxEvents: int('可选：最多返回事件条数，默认 200，上限 1000', { minimum: 0, maximum: 1000 }), offset: int('可选：从该事件第 N 字节继续（上次返回的 resume.offset）', { minimum: 0 }) }, required: ['from', 'to'],
+    properties: { from: int('起始 seq', { minimum: 0, maximum: MAX_SEQ }), to: int('结束 seq', { minimum: 0, maximum: MAX_SEQ }), limit: int('可选：最多返回字节数，默认 2000，上限 20000', { minimum: 0, maximum: 20000 }), maxEvents: int('可选：最多返回事件条数，默认 200，上限 1000', { minimum: 0, maximum: 1000 }), offset: int('可选：从该事件第 N 字节继续（上次返回的 resume.offset）', { minimum: 0 }), session: str('可选：要读的历史会话 id（只能用本项目账本里的会话；不传就是当前会话）') }, required: ['from', 'to'],
   },
   {
     name: 'soul_recall',
@@ -252,6 +254,16 @@ const tools = [
       cursor: int('可选：翻页游标，用上次返回的 next', { minimum: 0 }),
     },
     required: ['query'],
+  },
+  {
+    name: 'memory_reindex',
+    description: '从本机会话账本重建当前项目的原文索引。索引是派生数据：删掉或过期不会丢历史，重建后会重新可检索。只处理当前项目、只读账本，不调用模型。',
+    notes: '写操作（重建 span 索引）；不调用模型、不花钱；重建期间旧索引先清空，失败会明确报错。',
+    properties: {
+      maxSessions: int('可选：最多重灌多少个会话，默认 1000', { minimum: 1, maximum: 1000 }),
+      maxEvents: int('可选：最多重灌多少条事件，默认 200000', { minimum: 1000, maximum: 200000 }),
+    },
+    required: [],
   },
 ]
 
@@ -385,6 +397,21 @@ export function apply(ctx, input = {}) {
         id: hit.id, kind: hit.kind, claim: hit.claim, superseded: Boolean(hit.supersededAt),
         evidence: '图谱摘要', ...(expanded.length ? { alias: true } : {}),
       }))
+    },
+    retrievalStats: async agent => {
+      if (!config.memory.enabled || !store) return null
+      const scope = scopeForAgent(agent)
+      if (!scope) return null
+      const cwd = cwdForAgent(ctx, agent) ?? agent.session?.header?.cwd ?? null
+      let ledgerSessions = null
+      if (cwd) { try { ledgerSessions = listLedgerSessions({ cwd }).length } catch { ledgerSessions = null } }
+      return {
+        ledgerSessions,
+        indexedSessions: store.spanSessions(scope).length,
+        coverage: store.spanCoverage(scope),
+        report: readReindexReport(store, scope),
+        nodesWithoutSession: store.countNodesWithoutSession(scope),
+      }
     },
     graphStats: async agent => {
       if (!config.memory.enabled || !store) return null
@@ -775,7 +802,7 @@ export function apply(ctx, input = {}) {
             evolve?.observe({ scope: state.scope, taskKey: state.taskKey, taskTerms: state.terms, corrections: 1, toolErrors: 0, complete: true })
             // And it is a memory, not only an evolution signal: the one thing the user stopped
             // to correct is the one thing that must survive the next compaction.
-            if (config.memory.enabled) safe(() => recordCorrection(store, state.scope, { text: cleanText, intent, seq: 0 }))()
+            if (config.memory.enabled) safe(() => recordCorrection(store, state.scope, { text: cleanText, intent, seq: 0 }, { session: sid }))()
           }
         }
       })()
@@ -846,6 +873,7 @@ export function apply(ctx, input = {}) {
           let captured = null
           if (events.length) captured = safe(() => capture(store, state.scope, events, {
             hashOf: config.memory.verifyArtifacts && cwd ? path => fileFingerprint(cwd, path) : null,
+            session: sid,
           }))()
           // 回合日志：有落点的一轮记一行，闲聊不记。写失败只丢这一天的一行，不影响记忆。
           if (captured?.nodes && config.memory.turnLog) {
@@ -860,7 +888,7 @@ export function apply(ctx, input = {}) {
           // Then, and only then, close the coverage gap: whatever extraction did not turn into a
           // node gets a reference pointer, because a shadowed span with no node behind it is
           // findable only by guessing its wording. Zero checkpoint bytes; a handful of rows.
-          if (events.length && config.memory.promote) safe(() => promoteTurn(store, state.scope, events))()
+          if (events.length && config.memory.promote) safe(() => promoteTurn(store, state.scope, events, { session: sid }))()
           // Keep the addressable index current at turn end rather than on first lookup:
           // otherwise the card cannot say how far back it reaches until after a search.
           safe(() => ingest(store, state.scope, session))()
@@ -942,7 +970,7 @@ export function apply(ctx, input = {}) {
     // ---- tools ------------------------------------------------------------
     for (const definition of tools) {
       if (definition.name === 'soul_grep' && !config.memory.grep) continue
-      if (definition.name.startsWith('soul_') ? !config.memory.enabled : !config.enabled) continue
+      if ((definition.name.startsWith('soul_') || definition.name === 'memory_reindex') ? !config.memory.enabled : !config.enabled) continue
       disposers.push(ctx.tools.register({
         name: definition.name, description: withNotes(definition.description, definition.notes), output,
         parameters: { type: 'object', properties: definition.properties, required: definition.required, additionalProperties: false },
@@ -965,6 +993,17 @@ export function apply(ctx, input = {}) {
               const offset = Number(args.offset)
               if (!Number.isInteger(offset) || offset < 0) return { text: '参数 offset 必须是非负整数\n[err:E_ARG]' }
             }
+            if (args.session !== undefined) {
+              const wanted = String(args.session).trim()
+              if (!/^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$/.test(wanted) || wanted.includes('..')) return { text: '参数 session 必须是本项目账本里的会话 id\n[err:E_ARG]' }
+            }
+          }
+          if (definition.name === 'memory_reindex') {
+            for (const [key, min, max] of [['maxSessions', 1, 1000], ['maxEvents', 1000, 200000]]) {
+              if (args[key] === undefined) continue
+              const n = Number(args[key])
+              if (!Number.isInteger(n) || n < min || n > max) return { text: `参数 ${key} 必须是 ${min}-${max} 的整数\n[err:E_ARG]` }
+            }
           }
           if (definition.name === 'soul_grep') {
             if (args.regex !== undefined && typeof args.regex !== 'boolean') return { text: '参数 regex 必须是布尔值\n[err:E_ARG]' }
@@ -981,6 +1020,22 @@ export function apply(ctx, input = {}) {
           let value
           if (definition.name === 'evolve_status') value = { ...evolve.status(scope), hostProbe: runner.capability(session && exec.agent) }
           else if (definition.name === 'evolve_tree') value = current ? sizeReport(current.files) : sizeReport(readDefaults())
+          else if (definition.name === 'memory_reindex') {
+            const sid = String(session.id)
+            const cwd = cwdBySession.get(sid) ?? session.header?.cwd ?? null
+            if (!cwd) value = { error: 'no_project', note: '当前会话没有可用的项目目录，无法定位账本。' }
+            else {
+              try {
+                const opts = { cwd }
+                if (args.maxSessions !== undefined) opts.maxSessions = Number(args.maxSessions)
+                if (args.maxEvents !== undefined) opts.maxEvents = Number(args.maxEvents)
+                const report = reindexFromLedger(store, scope, opts)
+                value = { ...report, note: report.truncated
+                  ? '达到本次上限，没重灌的会话仍在账本里；调大 maxSessions / maxEvents 再跑一次即可。'
+                  : '索引已从账本重建：旧 span 已清空并重灌，逐字原文仍在账本里。' }
+              } catch (err) { value = { error: 'reindex_failed', note: String(err?.message ?? err) } }
+            }
+          }
           else if (definition.name === 'soul_grep') {
             const sid = String(session.id)
             const state = lookupState(sid)
@@ -1014,10 +1069,13 @@ export function apply(ctx, input = {}) {
               else {
                 if (found.total) state.misses = 0
                 else state.misses += 1
+                const hits = found.total ?? found.count ?? 0
                 value = {
                   query: args.query,
                   source: target === 'external' ? 'external' : 'span',
                   ...found,
+                  confidence: hits ? 'strong' : 'none',
+                  ...(hits ? {} : { whatMissing: `已检索 ${found.scanned ?? 0} 条索引，命中 0 条；没找到不等于没发生（索引只覆盖保留期内的会话）。` }),
                   ...(indexed ? { indexed: { added: indexed.added, remaining: indexed.remaining } } : {}),
                   ...(external ? { external } : {}),
                 }
@@ -1038,7 +1096,17 @@ export function apply(ctx, input = {}) {
                     note: '本轮的检索字节预算已用完。用现有信息作答，并明确说明哪一处是推测。\n[err:E_BUDGET]' }
                 } else {
                   const asked = args.limit === undefined ? 2000 : (Number.isFinite(Number(args.limit)) ? Math.max(0, Math.floor(Number(args.limit))) : 2000)
-                  value = expandRange(session, Number(args.from), Number(args.to), { limit: Math.min(asked, room), maxEvents: args.maxEvents, offset: args.offset })
+                  const wantedSession = args.session === undefined ? '' : String(args.session).trim()
+                  const expandOpts = { limit: Math.min(asked, room), maxEvents: args.maxEvents, offset: args.offset }
+                  if (wantedSession && wantedSession !== sid) {
+                    const cwd = cwdBySession.get(sid) ?? session.header?.cwd ?? null
+                    try {
+                      if (!cwd) throw new Error('当前会话没有可用的项目目录')
+                      value = { session: wantedSession, source: 'ledger', ...expandRange(readSessionLedger(wantedSession, { cwd }), Number(args.from), Number(args.to), expandOpts) }
+                    } catch (err) { value = { error: 'session_unavailable', session: wantedSession, note: String(err?.message ?? err) } }
+                  } else {
+                    value = expandRange(session, Number(args.from), Number(args.to), expandOpts)
+                  }
                 }
               } else {
                 // 原话层：source=quote 时跳过图谱、直接翻原文（含历史会话），
@@ -1084,23 +1152,32 @@ export function apply(ctx, input = {}) {
                   // seq is a line number in someone else's file, and writing it into an anchor
                   // makes the next expansion jump to the wrong text.
                   const localSpans = spans.filter(row => !String(row.session ?? '').includes(':'))
-                  if (localSpans.length && wanted !== 'external') recordLookup(store, scope, args.query, localSpans)
+                  if (localSpans.length && wanted !== 'external') recordLookup(store, scope, args.query, localSpans, { session: sid })
                   if (spans.length || graph.hits.length) state.misses = 0
                   else state.misses += 1
                   auditRetrieval(scope, { tool: 'soul_recall', queryHash: hash(String(args.query || '')), hits: spans.length, bytes: found.bytes, scope: wanted })
                 }
+                const confidence = spans.length
+                  ? (literal || spans.some(row => row.exact) ? 'strong' : 'weak')
+                  : (graph.hits.length ? 'weak' : 'none')
+                const whatMissing = confidence === 'strong' ? null
+                  : !spans.length
+                    ? (graph.hits.length ? '只有图谱摘要，未核对原文；要原话用 soul_expand。' : '原文与图谱都没有命中；没找到不等于没发生（索引只覆盖保留期内的会话）。')
+                    : '原文命中但不是精确匹配，关键结论要用 soul_grep 或 soul_expand 核对。'
                 value = {
                   query: args.query,
                   ...(graph.hits.length && aliasExpansion.hits.length ? { aliasHits: aliasExpansion.hits, aliasNote: '别名命中只用于召回，证据等级仍是图谱摘要/原文副本，不是原文。' } : {}),
                   source: wanted === 'external'
                     ? (spans.length ? 'external' : 'external-empty')
-                    : spans.length ? (graph.hits.length ? 'node+span' : 'span') : 'node',
+                    : spans.length ? (graph.hits.length ? 'node+span' : 'span') : graph.hits.length ? 'node' : 'none',
                   // 证据等级不是装饰：原文可以直接引用，图谱节点是提炼过的摘要，
                   // 关联推断只是「可能相关」。三者混在一起返回，模型会把摘要当原话。
                   evidenceGuide: '原文副本=会话日志的脱敏索引，能定位但可能不是逐字原话（要原话用 soul_expand）；图谱摘要=从对话提炼的节点，可能已被压缩改写；关联推断=图谱多跳关联，未经原文核对。',
-                  nodes: graph.hits.map(row => ({ ...row, evidence: '图谱摘要' })),
-                  neighbours: graph.neighbours.map(row => ({ ...row, evidence: '关联推断' })),
-                  spans: spans.map(row => ({ ...row, evidence: '原文副本' })),
+                  confidence,
+                  ...(whatMissing ? { whatMissing } : {}),
+                  nodes: graph.hits.map(row => ({ ...row, evidence: '图谱摘要', label: '[摘要]' })),
+                  neighbours: graph.neighbours.map(row => ({ ...row, evidence: '关联推断', label: '[推断]' })),
+                  spans: spans.map(row => ({ ...row, evidence: '原文副本', label: '[账本]' })),
                   coverage: store.spanCoverage(scope),
                   ...(searched ? { retrieval: searched } : {}),
                   ...(searched || wanted === 'graph' ? {} : { routingNote: `图谱命中 ${graph.hits.length} 条，未检索原文；要找路径、错误码或标识符请用 soul_grep。` }),

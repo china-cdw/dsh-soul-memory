@@ -955,7 +955,7 @@ async function searchNotes(args, graphSearch, agent, bridge, aliasesEnabled = fa
           (hit.alias ? '（别名命中）' : '');
         const body = hit.sensitive ? '（正文含敏感信息（凭据或个人信息），已隐藏；确需查看用 memory_read ' + hit.note.id + '）' : makeSnippet(hit.bodyText, searchQuery);
         const evidence = evidenceBrief(hit.note.evidence, { sensitive: hit.sensitive });
-        return '[' + hit.note.id + '] ' + hit.note.title + '（' + (hit.note.created || '').slice(0, 10) + '）' + flags + '\n  ' +
+        return '[笔记] [' + hit.note.id + '] ' + hit.note.title + '（' + (hit.note.created || '').slice(0, 10) + '）' + flags + '\n  ' +
           body + (evidence ? '\n  证据：' + evidence : '') + '\n  读取：memory_read ' + hit.note.id;
       });
       sections.push('【归档记忆】找到 ' + scored.length + ' 条（显示前 ' + shown.length + ' 条）：\n\n' + lines.join('\n\n'));
@@ -1232,6 +1232,18 @@ async function sensitiveTool(args, exec, { sensitiveNodes = null, unsensitiveNod
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
+const coreSourcesPath = () => memoryPath('CORE-SOURCES.json');
+function readCoreSources() {
+  try {
+    const parsed = JSON.parse(readFileSync(coreSourcesPath(), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+async function writeCoreSources(map) {
+  await atomicWrite(coreSourcesPath(), JSON.stringify(map, null, 2) + '\n');
+}
+const coreSectionHash = (body) => createHash('sha256').update(String(body ?? '').trim()).digest('hex').slice(0, 16);
+
 async function editCore(args, exec = null) {
   const coreSession = String(exec?.agent?.session?.id ?? "").trim();
   if (coreSession && modeOf(coreSession) !== "normal") {
@@ -1292,9 +1304,32 @@ async function editCore(args, exec = null) {
         return coreBudgetFailure(coreSession, head + advice + '\n分节占用：' + sizes);
       }
       await atomicWrite(corePath(), next);
+      // 来源登记是旁路：写失败不回滚 MEMORY.md，但体检会把“来源未知”算出来。
+      let sourceLine = '';
+      try {
+        const sources = readCoreSources();
+        const seq = coreSession ? sessionSeqOf(coreSession) : null;
+        if (action === 'remove') {
+          for (const key of Object.keys(sources)) {
+            if (key.toLowerCase() === section.toLowerCase()) delete sources[key];
+          }
+        } else {
+          const written = parsed.sections.find((s) => s.title.toLowerCase() === section.toLowerCase());
+          if (written) {
+            sources[written.title] = {
+              session: coreSession || null,
+              seq: Number.isInteger(seq) ? seq : null,
+              hash: coreSectionHash(written.body),
+              at: Date.now(),
+            };
+            sourceLine = ' 来源：' + (coreSession || '未知会话') + (Number.isInteger(seq) ? '#' + seq : '');
+          }
+        }
+        await writeCoreSources(sources);
+      } catch { /* 来源登记失败不影响核心记忆本身 */ }
       const verb = action === 'append' ? '追加' : (action === 'replace' ? '替换' : '删除');
       const warn = next.length > CORE_BUDGET ? '（注意：核心记忆仍超 ' + CORE_BUDGET + ' 字（' + next.length + ' 字），注入时会截断尾部；继续用 replace 精简）' : '';
-      return '已' + verb + '核心记忆分节「' + section + '」。当前核心记忆 ' + next.length + ' 字符。' + warn;
+      return '已' + verb + '核心记忆分节「' + section + '」。当前核心记忆 ' + next.length + ' 字符。' + sourceLine + warn;
     }));
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
@@ -1422,7 +1457,7 @@ async function brief(graphStats, agent, bridge, graphNodes, questions = false, r
  * 最后固定列出「这台机器测不到什么」——体检的边界比结论更重要，
  * 否则「全绿」很容易被当成「一切正常」。
  */
-async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes) {
+async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes, retrievalStats = null) {
   const checks = [];
   const add = (id, ok, detail, fix) => checks.push({ id, ok, detail, ...(fix ? { fix } : {}) });
   try {
@@ -1434,6 +1469,19 @@ async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes) {
       const over = Math.max(0, size - CORE_BUDGET);
       add('core.budget', over === 0, `${size} 字符 / 预算 ${CORE_BUDGET}` + (over ? `，尾部 ${over} 字每轮不注入；文件没丢，全文在 ${corePath()}` : ''),
         over ? '用 memory_core 精简过期条目' : '');
+      // 核心记忆是一句话结论，不是证据本身：没有来源的条目不是“错”，但不能当“已验证”。
+      const sources = readCoreSources();
+      const sections = parseCoreSections(core).sections;
+      const unknown = sections.filter((s) => !sources[s.title]).map((s) => s.title);
+      const stale = sections.filter((s) => {
+        const source = sources[s.title];
+        return source && source.hash && source.hash !== coreSectionHash(s.body);
+      }).map((s) => s.title);
+      add('core.sources', unknown.length === 0 && stale.length === 0,
+        `${sections.length} 节；已登记 ${sections.length - unknown.length} 节` +
+        (unknown.length ? `；来源未知 ${unknown.length} 节（${unknown.slice(0, 3).join('、')}${unknown.length > 3 ? '…' : ''}）` : '') +
+        (stale.length ? `；登记后内容已变 ${stale.length} 节（${stale.slice(0, 3).join('、')}${stale.length > 3 ? '…' : ''}）` : ''),
+        unknown.length || stale.length ? '用 memory_core 重写一次对应分节，会自动登记当前会话来源；旧内容没有来源，不能事后补造' : '');
     }
     // 1b. 打码自检：静态扫描只能证明源码里没有私钥字面量，证明不了打码函数真的会打码。
     // 0.4.17 的整块正则丢了一个反斜杠，全量测试仍全绿，只有端到端输出能发现。
@@ -1498,6 +1546,27 @@ async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes) {
           st ? '' : '重启宿主；仍失败看日志里的图谱库错误');
       } catch (e) { add('graph.open', false, '图谱读取失败：' + errText(e), '图谱是衍生数据，可删库重建'); }
     } else add('graph.open', true, '未接入图谱（memory.enabled=false 或启动早期）');
+    if (retrievalStats && agent) {
+      try {
+        const st = await retrievalStats(agent)
+        if (!st) add('retrieval.coverage', true, '未接入检索层')
+        else {
+          const report = st.report
+          const ratio = report?.coverage?.ratio
+          const events = report?.coverage?.consideredEvents
+          const missing = Array.isArray(report?.coverage?.missing) ? report.coverage.missing : []
+          add('retrieval.coverage', typeof ratio === 'number' && ratio >= 80,
+            report
+              ? `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；有效事件 ${events ?? '?'}，覆盖率 ${ratio ?? '?'}%`
+              : `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；还没跑过 memory_reindex，事件覆盖率未知` +
+                (missing.length ? `；缺 ${missing.slice(0, 3).join('、')}` : ''),
+            typeof ratio === 'number' && ratio >= 80 ? '' : '用 memory_reindex 从账本重建；账本原文件不会被改动');
+          add('retrieval.sources', st.nodesWithoutSession === 0,
+            st.nodesWithoutSession ? `${st.nodesWithoutSession} 个旧节点没有来源会话，不能当已验证` : '图谱节点都带来源会话',
+            st.nodesWithoutSession ? '旧节点不能补造来源；新节点会自动记录，重要结论可用 memory_core 重写一次' : '');
+        }
+      } catch (e) { add('retrieval.coverage', false, '检索覆盖读取失败：' + errText(e), '检查 span 表与账本目录权限'); }
+    }
     if (listRetiredNodes && agent) {
       try {
         const retired = await listRetiredNodes(agent);
@@ -2003,7 +2072,7 @@ async function conflictsTool(args = {}, exec = null, { conflictProvider = null }
   } catch (e) { return failMessage('E_INTERNAL', errText(e)); }
 }
 
-export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, auditReview = null, conflictProvider = null, reviewSummary = null, questions = true, checklists = true, handoff = true, conflicts = true, aliases = true, core = true } = {}) {
+export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null, graphNodes = null, retrievalStats = null, coding = null, lessons = null, codegraph = null, bridge = null, dreaming = null, generate = null, retireNodes = null, restoreNodes = null, listRetiredNodes = null, sensitiveNodes = null, unsensitiveNode = null, auditSensitive = null, auditReview = null, conflictProvider = null, reviewSummary = null, questions = true, checklists = true, handoff = true, conflicts = true, aliases = true, core = true } = {}) {
   const bridgeCfg = bridge && typeof bridge === 'object' ? bridge : null
   dreamingCfg = { ...DREAMING_DEFAULTS, ...(dreaming && typeof dreaming === 'object' ? dreaming : {}) };
   setDreamGenerator(generate);
@@ -2160,7 +2229,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
       description: '记忆体检：把「坏了谁会知道」变成能直接跑的检查——核心记忆预算、索引与 notes/ 对账、踩坑日志可解析、最近备份能打开、图谱可读、回收节点还在、billion-context 桥接；最后列出这台机器测不到的项。只读，不调用模型。',
       notes: '只读；只报告不修复、不写盘；不调用模型、不花钱；测不到的项会明说。',
       parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
-      execute: (_args, exec) => doctor(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, listRetiredNodes),
+      execute: (_args, exec) => doctor(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, listRetiredNodes, retrievalStats),
     },
     {
       name: 'memory_tier',

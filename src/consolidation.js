@@ -207,7 +207,7 @@ function identifierWindow(text, limit = 96) {
  * So the rule is coverage, not decay: no node, identifier-dense, about to be shadowed -> write
  * one. It costs the checkpoint zero bytes and turns a lexical coin-flip into a term lookup.
  */
-export function promoteUncovered(store, scope, blocks, { now = Date.now(), max = 4, minIdentifiers = 1 } = {}) {
+export function promoteUncovered(store, scope, blocks, { now = Date.now(), max = 4, minIdentifiers = 1, session = null } = {}) {
   const IDENT = /[A-Za-z0-9_]*[/.][A-Za-z0-9_./-]+|--[a-z][a-z-]+|\bv?\d+\.\d+\.\d+\b|\b[A-Z]{3,}\b/g
   const existing = new Set()
   // Identifiers the graph already knows, so a block adds information only if it brings
@@ -248,7 +248,7 @@ export function promoteUncovered(store, scope, blocks, { now = Date.now(), max =
     const id = `ref-${hash(`${scope}\u0000environment\u0000${claim}`).slice(0, 16)}`
     if (created.some(row => row.id === id)) continue
     store.recordNodes(scope, {
-      nodes: [{ id, kind: 'reference', claim, anchor: `seq:${candidate.block.seq}`, seq: candidate.block.seq, source: 'compaction' }],
+      nodes: [{ id, kind: 'reference', claim, anchor: `seq:${candidate.block.seq}`, seq: candidate.block.seq, source: 'compaction', session }],
     })
     // Claim them now, so a later block with the same identifiers is not worth another row.
     for (const identifier of candidate.fresh) present.add(identifier)

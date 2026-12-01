@@ -58,6 +58,8 @@ dsh plugin --profile desktop add "$PWD"
 - **精确 grep**（`soul_grep`）：按字面量或正则找路径、错误码、命令和行号，只回 seq 与命中行片段，不把整段正文塞进上下文；可用 `countOnly` 先数命中，再用 `cursor` 翻页。
 - **检索有预算**（`memory.retrievalCalls` / `memory.retrievalBytes`）：每轮默认最多 3 次、约 12KB；连续两次零命中会要求停止换词重搜。
 - **出口统一脱敏**：原文检索、grep、expand 三个出口都过同一套 private / PII / 凭据检查；原文索引默认本地保留 90 天、外部转录 7 天（`memory.spanRetentionDays` / `memory.externalRetentionDays`）。
+- **账本是原文，索引可重建**：span 索引只是派生数据，删了不丢历史；`memory_reindex` 从本项目会话账本重灌，`memory_doctor` 报账本会话数、已索引会话数、有效事件与覆盖率；`soul_expand` 传 `session` 可读历史会话，仍然只限本项目、仍然脱敏。
+- **每条结果带置信度**：`soul_recall` / `soul_grep` 返回 `confidence`（strong / weak / none）与 `whatMissing`；`none` 不返回 top1，只有图谱摘要时明确写「没查原文」。节点带来源会话，出口标 `[账本]` / `[摘要]` / `[推断]`。
 - **回合日志**（`memory.turnLog`）：每轮只要有记忆写入，就在 `$DSH_HOME/memory/turns/YYYYMMDD.md` 记一行；闲聊不记。
 - **个人信息默认只标记**：身份证号、手机号、带标签的病历号/患者姓名在归档与图谱里标为敏感，正文照常保存，注入与检索只露标题；确需查看用 `memory_read`。不做全量打码，避免毁掉医疗材料。误标可用 `memory_sensitive` 的 `list` / `unsensitive` 按条撤销，撤销后重新进入注入与检索。
 - **过期约束会提醒**：超过 `memory.staleConstraintDays`（默认 90 天）的约束，注入时多一句「记录于 YYYY-MM-DD，可能已过期」；设 0 关闭。`memory_brief` 另给一行「待复核 N 条」，只报条数与最早记录日，不返回正文。
@@ -212,7 +214,7 @@ dsh plugin --profile desktop add "$PWD"
 
 ## 工具
 
-下表是默认注册的 28 个工具，总开关是 `config.memory.enabled`（设成 false，`memory_*` 与 `soul_*` 一起不注册）。`evolve_status`、`evolve_diagnose`、`evolve_request`、`evolve_tree` 等 `evolve_*` 是另一组，由顶层 `config.enabled` 控制；打开它会同时要求配好 provider/model，否则加载时报错。两组都开时最多 31 个。
+下表是默认注册的 29 个工具，总开关是 `config.memory.enabled`（设成 false，`memory_*` 与 `soul_*` 一起不注册）。`evolve_status`、`evolve_diagnose`、`evolve_request`、`evolve_tree` 等 `evolve_*` 是另一组，由顶层 `config.enabled` 控制；打开它会同时要求配好 provider/model，否则加载时报错。两组都开时最多 32 个。
 
 代码图谱两个工具（`code_explore` / `code_impact`）是可选的：需要额外装一次 [CodeGraph](https://github.com/colbymchenry/codegraph)（`npm i -g @colbymchenry/codegraph`），并在目标仓库跑一次 `codegraph init`。没装或没建索引时它们只回复「怎么装 / 怎么建」，不影响其余记忆功能；`config.codegraph.enabled: false` 可以整个关掉。
 
@@ -243,7 +245,8 @@ dsh plugin --profile desktop add "$PWD"
 | `review_brief` | 生成只读评审的 brief：写死只读边界、`文件:行号 + 严重度 + 改法` 格式、超时不算通过、最多 4 轮 | `goal?`、`repo?`、`base?`、`diff?`、`outOfScope?`、`checks?`、`focus?`、`round?` |
 | `soul_recall` | 从会话图谱/历史原文/其他 AI 工具的转录里回捞（每条带 `evidence`：原文副本 / 图谱摘要 / 关联推断） | `query`、`k?`、`source?`（auto/quote/graph/external） |
 | `soul_grep` | 精确检索会话原文：按字面量或正则找路径、错误码、命令、行号，只返回 seq 与短片段；要逐字原文再用 `soul_expand` | `query`、`regex?`、`scope?`（project/session/external）、`limit?`（默认 3，上限 5）、`context?`、`countOnly?`、`cursor?` |
-| `soul_expand` | 按 seq 区间展开原文（默认 2000 字节 / 200 条，上限 20000 / 1000）；首条事件被裁剪时用 `from=resume.seq` + `offset=resume.offset` 续读，其他截断用 `from=to+1`；零预算返回的 `next` 即续读起点 | `from`、`to`（必填，0–1000000）；`limit?`、`maxEvents?`、`offset?`（默认 2000 / 200 / 0） |
+| `soul_expand` | 按 seq 区间展开原文（默认 2000 字节 / 200 条，上限 20000 / 1000）；传 `session` 可展开本项目账本里的历史会话；首条事件被裁剪时用 `from=resume.seq` + `offset=resume.offset` 续读，其他截断用 `from=to+1`；零预算返回的 `next` 即续读起点 | `from`、`to`（必填，0–1000000）；`limit?`、`maxEvents?`、`offset?`（默认 2000 / 200 / 0）、`session?` |
+| `memory_reindex` | 从本项目会话账本重建 span 索引：清空旧索引后逐会话重灌，返回会话数、事件数、span 数与覆盖率；索引是派生数据，账本才是原文 | `maxSessions?`（默认 1000）、`maxEvents?`（默认 200000） |
 | `code_explore` | 在仓库的代码索引里查符号/文件/功能：返回源码片段、入口与调用关系，替代「先 grep 再逐个翻文件」 | `query`、`repo?`、`maxBlocks?`（默认 3、上限 6）、`maxChars?` |
 | `code_impact` | 查符号或文件的影响半径：谁依赖它、调用关系，改动前判断波及面 | `symbol?`、`file?`（二选一）、`repo?`、`depth?`（默认 3）、`maxChars?` |
 
@@ -423,7 +426,7 @@ node scripts/sync-upstream.mjs --from <dsh-soul 目录>  # 同步上游新版本
 
 - 系统提示里的核心记忆是衍生视图：写入时满 3000 字会被拒绝（`E_CORE_FULL`，并说明超出多少）；手工改文件导致超预算时，注入仍会截断并写「尾部多少字没注入、全文在哪」，**文件才是权威**。
 - `index.json` 只是目录缓存：唯一认的是 `notes/*.md`；只改索引，下次自动核对时会被改回去。
-- 图谱节点是摘要，不是原话：`soul_recall` 的每条结果都标 `evidence`（原文副本 / 图谱摘要 / 关联推断）。原文副本是会话日志的脱敏索引，用来定位，不保证逐字；要逐字原话用 `soul_expand` 展开。
+- 图谱节点是摘要，不是原话：`soul_recall` 的每条结果都标 `[账本]` / `[摘要]` / `[推断]`，并给 `confidence` 与 `whatMissing`。原文副本是会话日志的脱敏索引，用来定位，不保证逐字；要逐字原话用 `soul_expand` 展开，历史会话传 `session`。
 - 备份只是历史存档，不参与读取；`memory_backup import` 默认只预演（dry-run），写之前自动快照。
 
 还有一条分界：**身份半**（记忆、规则、风格、设置）只属于这台机器和这个人，可以带走但不可移植；**能力半**（代码、工具、判据）可复制。升级插件只动能力半，永远不用新代码去重建别人的身份文件。
@@ -465,7 +468,7 @@ node scripts/export-memory-md.mjs --help
 npm test          # 全部自检脚本；任何一项失败即非零退出
 ```
 
-自检脚本随包发布在 `scripts/` 下：核心层 127 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 27 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 398 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
+自检脚本随包发布在 `scripts/` 下：核心层 132 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 27 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 403 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接/账本重建的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
 
 ---
 

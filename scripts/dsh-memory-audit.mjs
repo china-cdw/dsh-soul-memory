@@ -14,7 +14,7 @@ import { redact } from '../src/util.js';
 import { PRIVATE_KEY_BLOCK_RE } from '../src/memory/secrets.js';
 import { readPersona } from '../src/persona.js';
 import { normalize, extract, project } from '../src/skeleton.js'
-import { MemoryBuffer, projectionText, recall, neighbourhood } from '../src/memory.js';
+import { MemoryBuffer, projectionText, recall, neighbourhood, recordCorrection } from '../src/memory.js';
 import { Store } from '../src/store.js';
 import { sessionModeIntent } from '../src/memory/mode-intent.js';
 import { createPrivateStripper, stripPrivate } from '../src/memory/private.js';
@@ -22,12 +22,15 @@ import { checkGuard, _resetGuardCache } from '../src/memory/guard.js';
 import { TOKEN_HEADER, WRITE_TOKEN } from '../src/memory/web-guard.js';
 import { apply } from '../index.js';
 import { expandRange, MAX_SEQ, validateExpandArgs } from '../src/session-search.js';
+import { listLedgerSessions, readSessionLedger, projectFolder } from '../src/ledger.js';
+import { reindexFromLedger, readReindexReport } from '../src/reindex.js';
 import { chunkItems, parseCleanupVerdicts } from '../src/dreaming.js';
 import { setMode } from '../src/session-modes.js';
 import { detectPii, piiKinds } from '../src/memory/pii.js';
 import { staleSuffix } from '../src/memory/staleness.js';
 import { grepSpans, ingest, searchIndex } from '../src/span-index.js';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync } from 'node:zlib';
 
 // 锁测试要快：默认等待 35s，这里压到 300ms（withIndexLock 每次调用时读取）。
 process.env.DSH_X_MEMORY_LOCK_WAIT_MS = '300';
@@ -1687,13 +1690,57 @@ await t.test('R-5b 升级：schema 10 的 span 缺 created 也能打开并回填
   raw.close();
   const upgraded = new Store(db10);
   try {
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 11, '应升到 11');
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 12, '应升到 12');
     const cols = upgraded.db.prepare('PRAGMA table_info(span)').all().map((c) => c.name);
     assert.ok(cols.includes('created'), 'span 应补出 created 列：' + cols.join(','));
     const row = upgraded.db.prepare("SELECT text, created FROM span WHERE hash='v10-hash'").get();
     assert.equal(row?.text, '旧 span 保留', '旧记录不能丢');
     assert.ok(row?.created > 0, '旧记录应按升级时点回填 created：' + JSON.stringify(row));
   } finally { upgraded.close(); }
+});
+
+await t.test('R-5c 升级：schema 11 的重复 span 先去重再建唯一索引', async () => {
+  const db11 = join(memoryDir, 'schema11-span-dup.sqlite');
+  const raw11 = new DatabaseSync(db11);
+  raw11.exec(`CREATE TABLE span(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, session TEXT NOT NULL,
+    seq INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL,
+    text TEXT NOT NULL, bytes INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0,
+    sensitive_reason TEXT);
+    INSERT INTO span(scope,session,seq,kind,hash,text,bytes) VALUES('project:v11','s-v11',1,'x','h1','重复一',9);
+    INSERT INTO span(scope,session,seq,kind,hash,text,bytes) VALUES('project:v11','s-v11',1,'x','h2','重复二',9);
+    PRAGMA user_version=11;`);
+  raw11.close();
+  const up11 = new Store(db11);
+  try {
+    assert.equal(up11.db.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(up11.db.prepare('SELECT COUNT(*) n FROM span').get().n, 1, '同一 session+seq 应只留一条');
+    assert.equal(up11.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='index' AND name='span_occurrence'").get().n, 1);
+  } finally { up11.close(); }
+});
+
+await t.test('R-5d 升级：schema 11 的 node 表没有 session 也能补列建索引', async () => {
+  const db11 = join(memoryDir, 'schema11-node-session.sqlite');
+  const raw11 = new DatabaseSync(db11);
+  raw11.exec(`CREATE TABLE node(
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, claim TEXT NOT NULL,
+    terms TEXT NOT NULL, anchor TEXT, hash TEXT, source TEXT, seq INTEGER NOT NULL DEFAULT 0,
+    pin INTEGER NOT NULL DEFAULT 0, valid_from INTEGER NOT NULL, valid_to INTEGER,
+    recorded_at INTEGER NOT NULL, weight REAL NOT NULL DEFAULT 1.0,
+    support INTEGER NOT NULL DEFAULT 1, hits INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active', created INTEGER NOT NULL, seen INTEGER NOT NULL,
+    sensitive INTEGER NOT NULL DEFAULT 0, sensitive_reason TEXT);
+    INSERT INTO node(id,scope,kind,claim,terms,valid_from,recorded_at,created,seen)
+      VALUES('n-old','project:v11','fact','旧节点','旧',1,1,1,1);
+    PRAGMA user_version=11;`);
+  raw11.close();
+  const up11 = new Store(db11);
+  try {
+    assert.equal(up11.db.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(up11.db.prepare("SELECT COUNT(*) n FROM pragma_table_info('node') WHERE name='session'").get().n, 1);
+    assert.equal(up11.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='index' AND name='node_session'").get().n, 1);
+    assert.equal(up11.db.prepare("SELECT session FROM node WHERE id='n-old'").get().session, null);
+  } finally { up11.close(); }
 });
 
 await t.test('R-6 grep：字面、正则、countOnly、翻页与 scope', async () => {
@@ -1809,6 +1856,61 @@ await t.test('R-11 展开：整条被私密遮掉时报告 hidden', async () => 
   assert.match(out.note || '', /2 条事件含私密或凭据/, '应说明隐藏原因：' + JSON.stringify(out));
 });
 
+await t.test('R-12 账本：跨会话展开只读本项目，且拒绝越权 id', async () => {
+  const cwd = join(home.dir, 'proj-ledger');
+  const sid = 'session-0001';
+  const folder = projectFolder(cwd);
+  const dir = join(home.dir, 'sessions', folder, sid);
+  await mkdir(dir, { recursive: true });
+  const header = { type: 'session', cwd, createdAt: 1 };
+  const ev1 = { seq: 1, type: 'user/message', time: 1000, data: { message: { content: [{ type: 'text', text: '第一行 路径 E:/repo/ledger.js' }] } } };
+  const ev2 = { seq: 2, type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text: '第二行 结论：账本可读' }] } } };
+  const lines = [JSON.stringify(header), JSON.stringify(ev1), JSON.stringify(ev2)].join('\n') + '\n';
+  await writeFile(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines)));
+  const listed = listLedgerSessions({ cwd });
+  assert.equal(listed.length, 1, '应列出一个会话：' + JSON.stringify(listed));
+  assert.equal(listed[0].session, sid);
+  const ledger = readSessionLedger(sid, { cwd });
+  assert.equal(ledger.total, 2);
+  const out = expandRange(ledger, 1, 2, { limit: 1000 });
+  assert.match(out.text, /E:\/repo\/ledger\.js/, '应能展开历史会话原文：' + JSON.stringify(out));
+  assert.match(out.text, /账本可读/);
+  assert.throws(() => readSessionLedger('../escape', { cwd }), /会话 id 不合法/);
+  assert.throws(() => readSessionLedger(sid, { cwd: join(home.dir, 'other') }), /账本/);
+});
+
+await t.test('R-13 重建：reindexFromLedger 清空旧 span 并从账本重灌', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:reindex';
+    store.putSpans(scope, 'old-session', [{ seq: 1, kind: 'old', text: '旧数据 应被清掉', hash: 'oldhash', indexText: '旧数据' }]);
+    const out = reindexFromLedger(store, scope, { cwd: join(home.dir, 'proj-ledger') });
+    assert.equal(out.sessions, 1, '应重灌一个会话：' + JSON.stringify(out));
+    assert.equal(out.coverage.ledgerSessions, 1);
+    assert.ok(out.spans >= 2, '应重灌至少两条：' + JSON.stringify(out));
+    assert.equal(out.coverage.missing.length, 0);
+    const report = readReindexReport(store, scope);
+    assert.equal(report.sessions, 1, '体检应读到重建报告：' + JSON.stringify(report));
+    const hits = searchIndex(store, scope, 'ledger.js', { limit: 3 });
+    assert.ok(hits.spans.some(row => /E:\/repo\/ledger\.js/.test(row.text)), '重建后应能搜到：' + JSON.stringify(hits));
+    assert.equal(store.spanSessions(scope)[0].session, 'session-0001');
+    assert.equal(searchIndex(store, scope, '旧数据', { limit: 3 }).spans.length, 0, '旧 span 应被清空');
+  } finally { store.close(); }
+});
+
+await t.test('R-14 节点来源：新节点带 session，旧节点计入无来源', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:source';
+    const id = recordCorrection(store, scope, { text: '以后都用 SQLite 存索引', intent: '存储选择', seq: 7 }, { session: 'session-src-1' });
+    assert.ok(id, '应写入修订节点');
+    assert.equal(store.nodeRow(id).session, 'session-src-1', '新节点应带来源会话');
+    assert.equal(store.countNodesWithoutSession(scope), 0);
+    store.recordNodes(scope, { nodes: [{ id: 'legacy-node', kind: 'constraint', claim: '旧节点没有来源' }] });
+    assert.equal(store.countNodesWithoutSession(scope), 1, '旧节点应计入无来源');
+  } finally { store.close(); }
+});
+
 await t.test('M-3 撤销：笔记与图谱节点清位后重新进入注入', async () => {
   const phone = '13900001111';
   const saved = await callTool(tools1, 'memory_write', { title: '撤销测试', content: '联系人手机号 ' + phone, force: true });
@@ -1865,7 +1967,7 @@ await t.test('M-2/M-4 升级：先备份、只补列、不再自动标敏感', a
   raw.close();
   const upgraded = new Store(db8);
   try {
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 11, '应升到 11');
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 12, '应升到 12');
     assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node').get().c, count, '条数不能变');
     assert.equal(upgraded.nodeRow('m-device').sensitive, false, '迁移不该自动把设备编号标成敏感');
     assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node WHERE sensitive=1').get().c, 0, '1000 条设备编号不该被回填成敏感');

@@ -6,7 +6,7 @@ import { segment } from './span-index.js'
 import { piiKinds, PII_LABELS } from './memory/pii.js'
 import { memoryPath } from './memory/util.js'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
 export const MAX_SPANS_PER_SCOPE = 20000
@@ -185,6 +185,7 @@ export class Store {
           anchor TEXT,
           hash TEXT,
           source TEXT,
+          session TEXT,
           seq INTEGER NOT NULL DEFAULT 0,
           pin INTEGER NOT NULL DEFAULT 0,
           valid_from INTEGER NOT NULL,
@@ -230,8 +231,7 @@ export class Store {
           sensitive INTEGER NOT NULL DEFAULT 0,
           sensitive_reason TEXT,
           created INTEGER NOT NULL DEFAULT 0);
-        CREATE UNIQUE INDEX IF NOT EXISTS span_hash ON span(scope, hash);
-        CREATE INDEX IF NOT EXISTS span_seq ON span(scope, session, seq);
+        CREATE INDEX IF NOT EXISTS span_hash ON span(scope, hash);
         CREATE TABLE IF NOT EXISTS span_meta(
           scope TEXT NOT NULL,
           session TEXT NOT NULL,
@@ -262,6 +262,22 @@ export class Store {
         if (!columns('node').includes('sensitive_reason')) this.db.exec('ALTER TABLE node ADD COLUMN sensitive_reason TEXT')
         if (!columns('span').includes('sensitive')) this.db.exec('ALTER TABLE span ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0')
         if (!columns('span').includes('sensitive_reason')) this.db.exec('ALTER TABLE span ADD COLUMN sensitive_reason TEXT')
+        if (!columns('node').includes('session')) this.db.exec('ALTER TABLE node ADD COLUMN session TEXT')
+        this.db.exec('CREATE INDEX IF NOT EXISTS node_session ON node(scope, session)')
+        // schema 12: 同一会话的同一 seq 只能有一条记录；旧库按 (scope,hash) 去重会把
+        // 不同会话里的相同文本吞掉，重建索引时覆盖不全。先按新键去重，再换唯一索引。
+        if (version < 12) {
+          // 唯一索引必须在去重之后建：旧库允许 (scope,session,seq) 重复，先建索引会让整个迁移失败。
+          this.db.exec('DELETE FROM span WHERE id NOT IN (SELECT MIN(id) FROM span GROUP BY scope, session, seq)')
+          this.db.exec('DROP INDEX IF EXISTS span_hash')
+          // span_fts 没有稳定的行号映射，删掉重复 span 后按剩余行重建，避免 FTS 指回已删行。
+          this.db.exec('DELETE FROM span_fts')
+        }
+        this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS span_occurrence ON span(scope, session, seq)')
+        this.db.exec('CREATE INDEX IF NOT EXISTS span_hash ON span(scope, hash)')
+        if (version < 12) {
+          this.db.exec('INSERT INTO span_fts(rowid, text, scope, session, seq) SELECT id, text, scope, session, seq FROM span')
+        }
         const addedCreated = !columns('span').includes('created')
         if (addedCreated) this.db.exec('ALTER TABLE span ADD COLUMN created INTEGER NOT NULL DEFAULT 0')
         this.db.exec('CREATE INDEX IF NOT EXISTS span_created ON span(scope, created)')
@@ -691,9 +707,10 @@ export class Store {
       // retired 的节点不在这里复活：否则重放同一批抽取会静默撤销 retire / merge 去重。
       // 恢复只走显式的 dreaming restore。
       const insert = this.db.prepare(`INSERT INTO node(
-        id,scope,kind,claim,terms,anchor,hash,source,seq,pin,valid_from,valid_to,recorded_at,
-        weight,support,hits,state,created,seen,sensitive,sensitive_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        id,scope,kind,claim,terms,anchor,hash,source,session,seq,pin,valid_from,valid_to,recorded_at,
+        weight,support,hits,state,created,seen,sensitive,sensitive_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET support=support+1, claim=excluded.claim,
+        session=COALESCE(excluded.session, node.session),
         sensitive=MAX(node.sensitive, excluded.sensitive),
         sensitive_reason=COALESCE(excluded.sensitive_reason, node.sensitive_reason),
         seen=CASE WHEN node.state='active' THEN excluded.seen ELSE node.seen END`)
@@ -706,8 +723,9 @@ export class Store {
           || (kinds.length ? kinds.map(kind => PII_LABELS[kind]).filter(Boolean).join('、') : '')
           || (node.sensitive ? '手动标记' : null)
         insert.run(node.id, scope, String(node.kind), claim, JSON.stringify(termSet(claim)),
-          node.anchor ?? null, node.hash ?? null, node.source ?? null, Number(node.seq) || 0,
-          node.pin ? 1 : 0, now, null, now, 1, 1, 0, 'active', now, now, sensitive, reason)
+          node.anchor ?? null, node.hash ?? null, node.source ?? null, node.session ?? null,
+          Number(node.seq) || 0, node.pin ? 1 : 0, now, null, now, 1, 1, 0, 'active', now, now,
+          sensitive, reason)
       }
       const link = this.db.prepare('INSERT OR IGNORE INTO edge(id,scope,src,dst,rel,w,created) VALUES (?,?,?,?,?,?,?)')
       for (const edge of edges) {
@@ -951,7 +969,7 @@ export class Store {
    * and the same error dozens of times, and without it those copies crowd the top of every
    * result list while the rest of the history stays invisible.
    */
-  putSpans(scope, session, rows) {
+  putSpans(scope, session, rows, { prune = true } = {}) {
     if (!rows?.length) return 0
     let added = 0
     this.tx(() => {
@@ -966,7 +984,7 @@ export class Store {
         index.run(Number(result.lastInsertRowid), row.indexText ?? row.text, scope, session, row.seq)
         added++
       }
-      if (added) this.pruneSpans(scope)
+      if (added && prune) this.pruneSpans(scope)
     })
     return added
   }
@@ -1011,6 +1029,28 @@ export class Store {
   spanCoverage(scope) {
     const row = this.db.prepare('SELECT COUNT(*) n, MIN(seq) a, MAX(seq) b, COUNT(DISTINCT session) s FROM span WHERE scope=?').get(scope)
     return { spans: row?.n ?? 0, from: row?.a ?? null, to: row?.b ?? null, sessions: row?.s ?? 0 }
+  }
+
+  /** Per-session indexed shape, for coverage reports against the real session ledger. */
+  spanSessions(scope) {
+    return this.db.prepare(`SELECT s.session, COUNT(*) n, MIN(s.seq) a, MAX(s.seq) b,
+      COALESCE(m.watermark, -1) watermark FROM span s
+      LEFT JOIN span_meta m ON m.scope=s.scope AND m.session=s.session
+      WHERE s.scope=? GROUP BY s.session ORDER BY s.session`).all(scope)
+  }
+
+  /** Nodes written before schema 12 have no session pointer; doctor reports the gap. */
+  countNodesWithoutSession(scope) {
+    return this.db.prepare("SELECT COUNT(*) n FROM node WHERE scope=? AND (session IS NULL OR session='')").get(scope)?.n ?? 0
+  }
+
+  /** Drop the derived index for one project. The ledger is untouched and memory_reindex rebuilds. */
+  clearSpans(scope) {
+    this.tx(() => {
+      this.db.prepare('DELETE FROM span_fts WHERE scope=?').run(scope)
+      this.db.prepare('DELETE FROM span WHERE scope=?').run(scope)
+      this.db.prepare('DELETE FROM span_meta WHERE scope=?').run(scope)
+    })
   }
 
   /**

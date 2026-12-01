@@ -66,10 +66,12 @@ export class MemoryBuffer {
  * `hashOf(path)` lets artifact nodes remember the content they were written with, which is
  * what later makes "this evidence is stale" decidable instead of a guess.
  */
-export function capture(store, scope, events, { hashOf = null } = {}) {
+export function capture(store, scope, events, { hashOf = null, session = null } = {}) {
   const blocks = normalize(events)
   if (!blocks.length) return { nodes: 0, edges: 0, superseded: 0 }
   const extracted = extract(blocks, { scope, hashOf })
+  // 来源会话是节点的指针，不是推断：抽取阶段拿不到就留空，出口会标“来源未知”。
+  if (session) for (const node of extracted.nodes) node.session = node.session ?? session
   // Repeated human instructions reinforce one live node. Retired/invalidated nodes must
   // retain their history, and artifact identities remain temporal.
   const live = store.db.prepare("SELECT id, claim FROM node WHERE scope=? AND kind='constraint' AND state='active' AND valid_to IS NULL").all(scope)
@@ -165,7 +167,7 @@ export function supersedeConflicts(store, scope, nodes, { now = Date.now(), coll
  * made by the only authority in the session. Marked `source: 'correction'` so a card line can
  * be traced back to the sentence that caused it.
  */
-export function recordCorrection(store, scope, { text, intent = '', seq = 0 } = {}, { now = Date.now() } = {}) {
+export function recordCorrection(store, scope, { text, intent = '', seq = 0 } = {}, { now = Date.now(), session = null } = {}) {
   const statement = bounded(String(text ?? '').trim(), 200)
   // A bare "不对" corrects nothing usable on its own: it says the last answer was wrong without
   // saying what is right, and pinning it would put a contentless line on every future card.
@@ -174,7 +176,7 @@ export function recordCorrection(store, scope, { text, intent = '', seq = 0 } = 
   const claim = before ? `纠正（针对「${before}」）：${statement}` : `纠正：${statement}`
   const node = {
     id: hash([scope, "correction", statement].join("\u0000")).slice(0, 16),
-    kind: 'constraint', claim: bounded(claim, 400), seq, pin: 1, source: 'correction',
+    kind: 'constraint', claim: bounded(claim, 400), seq, pin: 1, source: 'correction', session,
   }
   store.recordNodes(scope, { nodes: [node] })
   return node.id
@@ -310,10 +312,10 @@ export function projectionText(store, scope, budget = 600, { sessionId = null, d
  * Runs after `capture`, never before: extraction gets its turn first, and promotion only sees
  * what it left uncovered.
  */
-export function promoteTurn(store, scope, events, { max = 2, now = Date.now() } = {}) {
+export function promoteTurn(store, scope, events, { max = 2, now = Date.now(), session = null } = {}) {
   const blocks = normalize(events)
   if (!blocks.length) return []
-  return promoteUncovered(store, scope, blocks, { max, now })
+  return promoteUncovered(store, scope, blocks, { max, now, session })
 }
 
 /**
@@ -451,14 +453,14 @@ function strengthOf(store, scope, id, hits) {
  * into a card hit instead of another scan. The node is a pointer, not a claim — it says where
  * to look, not what is true there.
  */
-export function recordLookup(store, scope, query, spans) {
+export function recordLookup(store, scope, query, spans, { session = null } = {}) {
   const q = String(query ?? '').trim()
   if (!q || !Array.isArray(spans) || !spans.length) return null
   const first = spans[0]
   const id = hash(`${scope}\u0000lookup\u0000${q.toLowerCase()}`).slice(0, 16)
   store.recordNodes(scope, { nodes: [{
     id, kind: 'reference', claim: `常用检索：${bounded(q, 40)}`,
-    anchor: `seq:${first.seq}`, seq: first.seq,
+    anchor: `seq:${first.seq}`, seq: first.seq, session,
   }] })
   return id
 }
