@@ -8,35 +8,28 @@
 
 import { listLedgerSessions, readSessionLedger } from './ledger.js'
 import { MAX_SPANS_PER_SCOPE } from './store.js'
-import { textOfEvent } from './session-search.js'
-import { segment } from './span-index.js'
-import { stripPrivate } from './memory/private.js'
-import { detectPii } from './memory/pii.js'
-import { hash, redact } from './util.js'
+import { isSystemPrompt, spanDraft } from './span-index.js'
 
 export const MAX_REINDEX_EVENTS = 200000
 
 function rowsOf(ledger) {
   const rows = []
   let empty = 0
+  let system = 0
   for (const event of ledger.events) {
     const seq = Number(event.seq)
     if (!Number.isFinite(seq)) continue
-    const text = redact(stripPrivate(textOfEvent(event)).text).trim()
-    if (!text) { empty++; continue }
-    const pii = detectPii(text)
+    if (isSystemPrompt(event)) { system++; continue }
+    const draft = spanDraft(event)
+    if (!draft) { empty++; continue }
     rows.push({
       seq,
       kind: String(event.type ?? ''),
-      text,
-      indexText: segment(text),
-      hash: hash(text),
-      sensitive: pii ? 1 : 0,
-      sensitiveReason: pii ? pii.label : null,
+      ...draft,
       created: Number(event.time) || undefined,
     })
   }
-  return { rows, empty }
+  return { rows, empty, system }
 }
 
 /**
@@ -50,13 +43,14 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
     skipped: 0,
     events: 0,
     empty: 0,
+    systemPrompts: 0,
     spans: 0,
     retained: 0,
     evicted: 0,
     evictedSessions: [],
     evictedSessionCount: 0,
     unprocessed: 0,
-    cap: MAX_SPANS_PER_SCOPE,
+    cap: Number(store.maxSpans ?? MAX_SPANS_PER_SCOPE),
     reachedCap: false,
     missing: [],
     truncated: false,
@@ -70,7 +64,7 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
     let ledger
     try { ledger = readSessionLedger(item.session, { cwd }) } catch { report.skipped++; report.missing.push(item.session); continue }
     seen.add(item.session)
-    const { rows, empty } = rowsOf(ledger)
+    const { rows, empty, system } = rowsOf(ledger)
     let take = rows
     if (report.events + rows.length > maxEvents) {
       take = rows.slice(0, Math.max(0, maxEvents - report.events))
@@ -85,6 +79,7 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
     report.sessions += 1
     report.events += take.length
     report.empty += empty
+    report.systemPrompts += system
     if (take.length < rows.length) break
   }
   // 重灌时保留期临时关掉：旧事件按自己的时间写入，但“重建”本身不该因为保留期丢掉一半。
@@ -97,11 +92,13 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
   report.unprocessed = Math.max(0, sessions.length - seen.size)
   report.retained = coverage.spans
   report.evicted = Math.max(0, report.spans - coverage.spans)
-  report.reachedCap = report.retained >= MAX_SPANS_PER_SCOPE || report.evicted > 0
+  report.reachedCap = report.retained >= report.cap || report.evicted > 0
   report.missing = [...new Set(report.missing)].slice(0, 20)
   report.evictedSessionCount = report.evictedSessions.length
   report.evictedSessions = report.evictedSessions.slice(0, 20)
-  const total = report.events + report.empty
+  // 覆盖率只对“可进索引的事件”算：空事件（没有可读文本）按设计不可检索，算进分母会把
+  // 60k 条真实会话显示成 10% 覆盖率。空事件单独报告，方便区分“没索引”和“本来就没文本”。
+  const total = report.events
   const out = {
     ...report,
     coverage: {
@@ -110,13 +107,17 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
       consideredEvents: total,
       generated: report.spans,
       retained: coverage.spans,
-      cap: MAX_SPANS_PER_SCOPE,
+      systemPrompts: report.systemPrompts,
+      emptyEvents: report.empty,
+      cap: report.cap,
       reachedCap: report.reachedCap,
       evicted: report.evicted,
       evictedSessionCount: report.evictedSessionCount,
       evictedSessions: report.evictedSessions,
       unprocessed: report.unprocessed,
       ratio: total ? Math.round((coverage.spans / total) * 1000) / 10 : null,
+      // 100% 表示“所有可索引事件都在索引里”，不是“所有对话都在”。
+      ratioBasis: 'indexable-events',
       missing: report.missing,
     },
     at: Date.now(),

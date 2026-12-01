@@ -6,10 +6,10 @@ import { segment } from './span-index.js'
 import { piiKinds, PII_LABELS } from './memory/pii.js'
 import { memoryPath } from './memory/util.js'
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
-export const MAX_SPANS_PER_SCOPE = 20000
+export const MAX_SPANS_PER_SCOPE = 60000
 export const MAX_ACTIVATIONS_PER_SCOPE = 20000
 
 const jsonText = value => value === null || value === undefined ? null : bounded(JSON.stringify(redactData(value)), 4000)
@@ -31,11 +31,14 @@ const parseJson = (value, fallback) => {
  * - `ledger` is append-only: every adoption must be explainable after the fact.
  */
 export class Store {
-  constructor(path, { now = Date.now, maxNodes = 500, spanRetentionDays = 0, externalRetentionDays = 0 } = {}) {
+  constructor(path, { now = Date.now, maxNodes = 500, maxSpans = MAX_SPANS_PER_SCOPE, spanRetentionDays = 0, externalRetentionDays = 0 } = {}) {
     this.path = path
     this.now = now
     this.spanRetentionDays = spanRetentionDays
     this.externalRetentionDays = externalRetentionDays
+    // 索引条数上限：可配置，默认 6 万条（本机实测约 330MB）。
+    // 这是派生索引的上限，不是账本上限；超出只会让更早的会话退回 soul_expand 读取。
+    this.maxSpans = maxSpans
     // The configured cap, so the automatic prune after every write honours `memory.maxNodes`
     // instead of a hard-coded 500 that only `/mem prune` could override.
     this.maxNodes = maxNodes
@@ -238,7 +241,9 @@ export class Store {
           watermark INTEGER NOT NULL DEFAULT -1,
           PRIMARY KEY(scope, session));
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS span_fts USING fts5(text, scope UNINDEXED, session UNINDEXED, seq UNINDEXED);
+        -- 外部内容表：正文只存一份（span.text），FTS 不再复制一份 span_fts_content。
+        -- 60k 条索引实测可省约 165MB；中文分词仍在写入时用 segment() 做，查询不变。
+        CREATE VIRTUAL TABLE IF NOT EXISTS span_fts USING fts5(text, scope UNINDEXED, session UNINDEXED, seq UNINDEXED, content='span', content_rowid='id');
 
         CREATE TABLE IF NOT EXISTS activation(
           id TEXT PRIMARY KEY,
@@ -270,19 +275,23 @@ export class Store {
           // 唯一索引必须在去重之后建：旧库允许 (scope,session,seq) 重复，先建索引会让整个迁移失败。
           this.db.exec('DELETE FROM span WHERE id NOT IN (SELECT MIN(id) FROM span GROUP BY scope, session, seq)')
           this.db.exec('DROP INDEX IF EXISTS span_hash')
-          // span_fts 没有稳定的行号映射，删掉重复 span 后按剩余行重建，避免 FTS 指回已删行。
-          this.db.exec('DELETE FROM span_fts')
         }
         this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS span_occurrence ON span(scope, session, seq)')
         this.db.exec('CREATE INDEX IF NOT EXISTS span_hash ON span(scope, hash)')
-        if (version < 12) {
-          this.db.exec('INSERT INTO span_fts(rowid, text, scope, session, seq) SELECT id, text, scope, session, seq FROM span')
-        }
         const addedCreated = !columns('span').includes('created')
         if (addedCreated) this.db.exec('ALTER TABLE span ADD COLUMN created INTEGER NOT NULL DEFAULT 0')
         this.db.exec('CREATE INDEX IF NOT EXISTS span_created ON span(scope, created)')
         // 只在刚补列时回填：老行没有写入时间，按升级时点补齐，避免保留期把历史一次清空。
         if (addedCreated) this.db.prepare('UPDATE span SET created=? WHERE created=0').run(this.now())
+
+        // schema 13: 旧 span_fts 自带一份正文副本（span_fts_content），改成外部内容表后不再复制。
+        // 旧表必须整表换掉：FTS5 不能就地改 content 选项。中文分词在这里按 segment() 重灌，
+        // 直接 SELECT text 会把汉字整段当一个词，中文检索会坏。
+        if (version < 13) {
+          this.db.exec('DROP TABLE IF EXISTS span_fts')
+          this.db.exec("CREATE VIRTUAL TABLE span_fts USING fts5(text, scope UNINDEXED, session UNINDEXED, seq UNINDEXED, content='span', content_rowid='id')")
+          this.rebuildSpanFts()
+        }
 
         if (version < 3) this.scrubObservationData()
         // v7: spans used to be stored verbatim. Redact them in place rather than dropping the
@@ -358,14 +367,29 @@ export class Store {
   /** One-time redaction of spans written before v7. Only rows that actually change are rewritten. */
   scrubSpans() {
     const update = this.db.prepare('UPDATE span SET text=?, bytes=? WHERE id=?')
-    const reindex = this.db.prepare('UPDATE span_fts SET text=? WHERE rowid=?')
     for (const row of this.db.prepare('SELECT id, text FROM span').all()) {
       const text = redact(row.text)
       if (text === row.text) continue
       // The hash column stays as written: it only de-duplicates, and rehashing could collide
       // two spans that differed only in a secret.
       update.run(text, Buffer.byteLength(text), row.id)
-      reindex.run(segment(text), row.id)
+    }
+    // 外部内容 FTS 不支持逐行 UPDATE（它按 rowid 从 span 读正文）；改完正文整表重灌一次。
+    this.rebuildSpanFts()
+  }
+
+  /** Rebuild span_fts from span.text, segmenting CJK the same way incremental ingest does. */
+  rebuildSpanFts() {
+    // 外部内容 FTS 上 DELETE FROM span_fts 会触发 malformed（FTS5 会去扫内容表）；
+    // delete-all 是 FTS5 官方清空命令，只清索引、不动 span。
+    this.db.exec("INSERT INTO span_fts(span_fts) VALUES('delete-all')")
+    const insert = this.db.prepare('INSERT INTO span_fts(rowid, text, scope, session, seq) VALUES (?,?,?,?,?)')
+    let last = 0
+    for (;;) {
+      const rows = this.db.prepare('SELECT id, text, scope, session, seq FROM span WHERE id>? ORDER BY id LIMIT 500').all(last)
+      if (!rows.length) break
+      for (const row of rows) insert.run(row.id, segment(row.text), row.scope, row.session, row.seq)
+      last = Number(rows[rows.length - 1].id)
     }
   }
 
@@ -981,7 +1005,7 @@ export class Store {
         if (!result.changes) continue
         // rowid ties the FTS row to the span row, so a result can carry its session and seq
         // without a second lookup — and without the seq collision two sessions would cause.
-        index.run(Number(result.lastInsertRowid), row.indexText ?? row.text, scope, session, row.seq)
+        index.run(Number(result.lastInsertRowid), segment(row.text), scope, session, row.seq)
         added++
       }
       if (added && prune) this.pruneSpans(scope)
@@ -990,10 +1014,26 @@ export class Store {
   }
 
   /**
+   * Delete indexed rows through FTS5's delete command.
+   *
+   * span_fts is an external-content table: DELETE FROM span_fts is not supported and
+   * surfaces as "database disk image is malformed". The delete command needs the same
+   * segmented text that was indexed, which is segment(span.text) by construction.
+   */
+  deleteSpanFts(where, ...params) {
+    const rows = this.db.prepare(`SELECT id, text, scope, session, seq FROM span WHERE ${where}`).all(...params)
+    if (!rows.length) return 0
+    const drop = this.db.prepare("INSERT INTO span_fts(span_fts, rowid, text, scope, session, seq) VALUES('delete', ?, ?, ?, ?, ?)")
+    for (const row of rows) drop.run(row.id, segment(row.text), row.scope, row.session, row.seq)
+    return rows.length
+  }
+
+  /**
    * Keep the span index bounded per project. Oldest rows go first (id is insertion order);
    * watermarks are left alone, so a pruned span is gone for good rather than re-ingested.
    */
-  pruneSpans(scope, limit = MAX_SPANS_PER_SCOPE, options = {}) {
+  pruneSpans(scope, limit = null, options = {}) {
+    const cap = Number(limit ?? this.maxSpans ?? MAX_SPANS_PER_SCOPE)
     const retentionDays = options.retentionDays ?? this.spanRetentionDays ?? 0
     const externalRetentionDays = options.externalRetentionDays ?? this.externalRetentionDays ?? 0
     const now = options.now ?? this.now()
@@ -1003,16 +1043,16 @@ export class Store {
       const cutoff = now - Math.max(0, Number(days)) * 86400000
       const shape = external ? "session LIKE '%:%'" : "session NOT LIKE '%:%'"
       const where = `scope=? AND created>0 AND created<? AND ${shape}`
-      this.db.prepare(`DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE ${where})`).run(scope, cutoff)
+      this.deleteSpanFts(where, scope, cutoff)
       removed += this.db.prepare(`DELETE FROM span WHERE ${where}`).run(scope, cutoff).changes ?? 0
     }
     drop(retentionDays, false)
     drop(externalRetentionDays, true)
     const n = this.db.prepare('SELECT COUNT(*) n FROM span WHERE scope=?').get(scope)?.n ?? 0
-    if (n <= limit) return removed
-    const cutoff = this.db.prepare('SELECT id FROM span WHERE scope=? ORDER BY id DESC LIMIT 1 OFFSET ?').get(scope, limit)?.id
+    if (n <= cap) return removed
+    const cutoff = this.db.prepare('SELECT id FROM span WHERE scope=? ORDER BY id DESC LIMIT 1 OFFSET ?').get(scope, cap)?.id
     if (cutoff === undefined) return removed
-    this.db.prepare('DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE scope=? AND id<=?)').run(scope, cutoff)
+    this.deleteSpanFts('scope=? AND id<=?', scope, cutoff)
     removed += this.db.prepare('DELETE FROM span WHERE scope=? AND id<=?').run(scope, cutoff).changes ?? 0
     return removed
   }
@@ -1047,9 +1087,13 @@ export class Store {
   /** Drop the derived index for one project. The ledger is untouched and memory_reindex rebuilds. */
   clearSpans(scope) {
     this.tx(() => {
-      this.db.prepare('DELETE FROM span_fts WHERE scope=?').run(scope)
+      // delete-all clears the whole external-content index; rebuild then re-adds every
+      // remaining scope from its span rows. Per-row delete commands would be slower here
+      // because a reindex clears tens of thousands of rows at once.
+      this.db.exec("INSERT INTO span_fts(span_fts) VALUES('delete-all')")
       this.db.prepare('DELETE FROM span WHERE scope=?').run(scope)
       this.db.prepare('DELETE FROM span_meta WHERE scope=?').run(scope)
+      this.rebuildSpanFts()
     })
   }
 

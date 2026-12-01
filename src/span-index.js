@@ -17,6 +17,26 @@ import { egressText } from './memory/egress.js'
 
 export const MAX_INGEST_PER_CALL = 4000
 
+// 系统提示每轮重复整份注入（实测单条约 237KB，246 条占索引 58MB），而且内容与用户问题无关。
+// 索引只做“定位”，原文仍在账本里，所以系统提示不进索引；需要时用 soul_expand 读。
+const SYSTEM_KIND = 'system/message'
+export const isSystemPrompt = event => String(event?.type ?? '') === SYSTEM_KIND
+
+/**
+ * 一条事件能否进索引，以及它的行内容。
+ * 系统提示和空文本返回 null；其余仍走同一套脱敏、私密剥离与 PII 标记。
+ */
+export function spanDraft(event) {
+  if (isSystemPrompt(event)) return null
+  const text = redact(stripPrivate(textOfEvent(event)).text).trim()
+  if (!text) return null
+  const pii = detectPii(text)
+  return {
+    text, indexText: segment(text), hash: hash(text),
+    sensitive: pii ? 1 : 0, sensitiveReason: pii ? pii.label : null,
+  }
+}
+
 const CJK = /[\u3400-\u9FFF\uF900-\uFAFF]/g
 
 /**
@@ -72,16 +92,9 @@ export function ingest(store, scope, session, { max = MAX_INGEST_PER_CALL, budge
     for (let seq = from; seq <= to; seq++) {
       const event = session.eventAt(seq)
       if (!event) continue
-      // Spans are raw tool output and user text: the one table that stores verbatim history
-      // must pass the same denylist as every other write before it reaches disk.
-      const text = redact(stripPrivate(textOfEvent(event)).text).trim()
-      if (!text) continue
-      // Span 是唯一逐字保存历史的地方：PII 必须在入库时就标记，查询时才不必依赖调用方自觉。
-      const pii = detectPii(text)
-      rows.push({
-        seq, kind: String(event.type ?? ''), text, indexText: segment(text), hash: hash(text),
-        sensitive: pii ? 1 : 0, sensitiveReason: pii ? pii.label : null,
-      })
+      const draft = spanDraft(event)
+      if (!draft) continue
+      rows.push({ seq, kind: String(event.type ?? ''), ...draft })
     }
     added += store.putSpans(scope, sessionId, rows)
     store.setSpanWatermark(scope, sessionId, to)
@@ -132,7 +145,9 @@ export function searchIndex(store, scope, query, { limit = 3, maxBytes = 4000, m
   if (primary) {
     try { ftsRows = store.searchSpans(scope, primary, want, { external }) } catch { ftsRows = [] }
     // 三个词以上先 AND；中文 bigram 常常 AND 不到，再退 OR，避免把整句当硬条件。
-    if (!ftsRows.length && andMode) {
+    // 但字面量查询（路径、错误码、带连字符的标识）不能退 OR：SYS-MARKER-UNIQUE 会被拆成
+    // 三个词，OR 会命中只含 UNIQUE 的无关行，读起来就像“系统提示被索引了”。
+    if (!ftsRows.length && andMode && !searched.literal) {
       mode = 'or'
       try { ftsRows = store.searchSpans(scope, terms.slice(0, 12).map(phrase).join(' OR '), want, { external }) } catch { ftsRows = [] }
     }

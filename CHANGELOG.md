@@ -1,5 +1,15 @@
 # 变更日志
 
+## 0.4.33
+
+- 索引瘦身：系统提示（`system/message`，每轮重复整份、实测单条约 237KB）按设计不进 span 索引；原文仍在账本里，需要时用 `soul_expand` 读。本机 246 条系统提示原本占 58.3MB。
+- FTS 不再复制正文：`span_fts` 改为外部内容表（`content='span'`），去掉 `span_fts_content`，正文只存 `span.text`。默认索引上限从 2 万条调到 6 万条；本机 6 万条实测约 330MB（旧版 2 万条约 318MB），覆盖率从 33% 提到 98.5%（922 条被上限挤出，账本未丢）。
+- 覆盖率口径修正：分母改为「可索引事件」，空事件单独计入 `emptyEvents`，系统提示单独计入 `systemPrompts`，并写 `ratioBasis: indexable-events`；100% 表示所有可索引事件都在索引里，不再把 12.8 万条空事件算进分母。
+- `memory_reindex` 报告新增 `systemPrompts`；`memory_doctor` 同步说明系统提示不进索引与 6 万条上限；索引条数上限仍由 `memory.maxSpans` 控制。
+- 修 schema 10/11/12 升级到 13 时的 `database disk image is malformed`：外部内容 FTS 不能直接 `DELETE FROM span_fts`，统一改用 `delete-all` 或 FTS5 `delete` 命令；`pruneSpans` / `clearSpans` 同步修正，避免删索引时把库弄坏。
+- 修字面量查询误命中：`SYS-MARKER-UNIQUE` 这类带连字符的查询被拆成三个词后，原本会退化成 OR，命中只含 `UNIQUE` 的无关行；现在字面量查询不做 OR 回退，仍由 LIKE 负责精确匹配。
+- 测试：新增 R-5e（schema 12 旧 FTS 迁到外部内容表后中文仍可搜）、R-13d（系统提示不进索引、空事件不占覆盖率分母）；核心层 133 → 136 项，共 25 组 407 项。
+
 ## 0.4.32
 
 - 修覆盖率口径：`memory_reindex` 报告新增 `generated` / `retained` / `evicted` / `evictedSessionCount` / `unprocessed` / `reachedCap`；`missing` 只表示真正没写入或读失败的会话，被 20000 条索引上限挤出的会话单独列在 `evictedSessions`，不再误报缺失。

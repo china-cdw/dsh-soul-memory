@@ -20,7 +20,7 @@ import { sessionModeIntent } from '../src/memory/mode-intent.js';
 import { createPrivateStripper, stripPrivate } from '../src/memory/private.js';
 import { checkGuard, _resetGuardCache } from '../src/memory/guard.js';
 import { TOKEN_HEADER, WRITE_TOKEN } from '../src/memory/web-guard.js';
-import { apply } from '../index.js';
+import { apply, settings } from '../index.js';
 import { expandRange, MAX_SEQ, validateExpandArgs } from '../src/session-search.js';
 import { listLedgerSessions, readSessionLedger, projectFolder } from '../src/ledger.js';
 import { reindexFromLedger, readReindexReport } from '../src/reindex.js';
@@ -1690,7 +1690,7 @@ await t.test('R-5b 升级：schema 10 的 span 缺 created 也能打开并回填
   raw.close();
   const upgraded = new Store(db10);
   try {
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 12, '应升到 12');
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 13, '应升到 13');
     const cols = upgraded.db.prepare('PRAGMA table_info(span)').all().map((c) => c.name);
     assert.ok(cols.includes('created'), 'span 应补出 created 列：' + cols.join(','));
     const row = upgraded.db.prepare("SELECT text, created FROM span WHERE hash='v10-hash'").get();
@@ -1713,7 +1713,7 @@ await t.test('R-5c 升级：schema 11 的重复 span 先去重再建唯一索引
   raw11.close();
   const up11 = new Store(db11);
   try {
-    assert.equal(up11.db.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(up11.db.prepare('PRAGMA user_version').get().user_version, 13);
     assert.equal(up11.db.prepare('SELECT COUNT(*) n FROM span').get().n, 1, '同一 session+seq 应只留一条');
     assert.equal(up11.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='index' AND name='span_occurrence'").get().n, 1);
   } finally { up11.close(); }
@@ -1736,7 +1736,7 @@ await t.test('R-5d 升级：schema 11 的 node 表没有 session 也能补列建
   raw11.close();
   const up11 = new Store(db11);
   try {
-    assert.equal(up11.db.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(up11.db.prepare('PRAGMA user_version').get().user_version, 13);
     assert.equal(up11.db.prepare("SELECT COUNT(*) n FROM pragma_table_info('node') WHERE name='session'").get().n, 1);
     assert.equal(up11.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='index' AND name='node_session'").get().n, 1);
     assert.equal(up11.db.prepare("SELECT session FROM node WHERE id='n-old'").get().session, null);
@@ -1911,7 +1911,7 @@ await t.test('R-13b 重建：条数上限算挤出，不算缺失', async () => 
   };
   await writeLedger('session-old', 1, 100, '旧会话');
   await writeLedger('session-new', 2, 20000, '新会话');
-  const store = new Store(':memory:');
+  const store = new Store(':memory:', { maxSpans: 20000 });
   try {
     const out = reindexFromLedger(store, 'project:cap', { cwd });
     assert.equal(out.sessions, 2, '两个会话都应重灌：' + JSON.stringify(out).slice(0, 400));
@@ -1927,6 +1927,67 @@ await t.test('R-13b 重建：条数上限算挤出，不算缺失', async () => 
     assert.ok(out.coverage.ratio < 100, '覆盖率应按保留条数算：' + out.coverage.ratio);
   } finally { store.close(); }
 });
+
+await t.test('R-13c 索引上限可配置：默认 6 万，可下调', async () => {
+  const a = new Store(':memory:');
+  const b = new Store(':memory:', { maxSpans: 5000 });
+  try {
+    assert.equal(a.maxSpans, 60000, '默认上限应为 6 万：' + a.maxSpans);
+    assert.equal(b.maxSpans, 5000, '显式上限应生效：' + b.maxSpans);
+    assert.equal(settings({ memory: { maxSpans: 5000 } }).memory.maxSpans, 5000, 'settings 应接受 memory.maxSpans');
+  } finally { a.close(); b.close(); }
+});
+await t.test('R-5e 升级：schema 12 的旧 FTS 改为外部内容表，且中文仍可搜', async () => {
+  const db12 = join(memoryDir, 'schema12-fts-content.sqlite');
+  const raw12 = new DatabaseSync(db12);
+  raw12.exec(`CREATE TABLE span(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, session TEXT NOT NULL,
+    seq INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL,
+    text TEXT NOT NULL, bytes INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0,
+    sensitive_reason TEXT, created INTEGER NOT NULL DEFAULT 0);
+    CREATE VIRTUAL TABLE span_fts USING fts5(text, scope UNINDEXED, session UNINDEXED, seq UNINDEXED);
+    INSERT INTO span(scope,session,seq,kind,hash,text,bytes,created) VALUES('project:v12fts','s-v12',1,'x','h12','中文检索正文',18,1);
+    INSERT INTO span_fts(rowid,text,scope,session,seq) VALUES(1,'中文检索正文','project:v12fts','s-v12',1);
+    PRAGMA user_version=12;`);
+  raw12.close();
+  const up12 = new Store(db12);
+  try {
+    assert.equal(up12.db.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(up12.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name='span_fts_content'").get().n, 0, '外部内容表不应再有 shadow content 表');
+    const hits = searchIndex(up12, 'project:v12fts', '中文检索', { limit: 3 });
+    assert.ok(hits.spans.length >= 1, '迁移后中文应可搜：' + JSON.stringify(hits));
+  } finally { up12.close(); }
+});
+
+await t.test('R-13d 重建：系统提示不进索引，空事件不计入覆盖率分母', async () => {
+  const cwd = join(home.dir, 'proj-skip');
+  const sid = 'session-skip';
+  const dir = join(home.dir, 'sessions', projectFolder(cwd), sid);
+  await mkdir(dir, { recursive: true });
+  const systemText = 'You are an AI agent powered by DeepSeek Harness. ' + '系统提示正文 '.repeat(400) + ' SYS-MARKER-UNIQUE';
+  const events = [
+    { seq: 1, type: 'system/message', time: 1000, data: { message: { content: [{ type: 'text', text: systemText }] } } },
+    { seq: 2, type: 'user/message', time: 2000, data: { message: { content: [{ type: 'text', text: '普通消息 USER-MARKER-UNIQUE' }] } } },
+    { seq: 3, type: 'command/done', time: 3000, data: {} },
+  ];
+  const lines = [JSON.stringify({ type: 'session', cwd, createdAt: 1 }), ...events.map(e => JSON.stringify(e))].join('\n') + '\n';
+  await writeFile(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines)));
+  const store = new Store(':memory:', { maxSpans: 1000 });
+  try {
+    const out = reindexFromLedger(store, 'project:skip', { cwd });
+    assert.equal(out.systemPrompts, 1, '应报告跳过的系统提示：' + JSON.stringify(out).slice(0, 400));
+    assert.equal(out.empty, 1, '空事件应单独计数：' + JSON.stringify(out).slice(0, 400));
+    assert.equal(out.events, 1, '覆盖率分母只算可索引事件：' + out.events);
+    assert.equal(out.spans, 1, '只应写入普通消息：' + out.spans);
+    assert.equal(out.coverage.consideredEvents, 1);
+    assert.equal(out.coverage.systemPrompts, 1);
+    assert.equal(out.coverage.emptyEvents, 1);
+    assert.equal(out.coverage.ratio, 100, '一条可索引事件应算出 100%：' + JSON.stringify(out.coverage));
+    assert.equal(searchIndex(store, 'project:skip', 'SYS-MARKER-UNIQUE', { limit: 3 }).spans.length, 0, '系统提示不应可搜');
+    assert.ok(searchIndex(store, 'project:skip', 'USER-MARKER-UNIQUE', { limit: 3 }).spans.length >= 1, '普通消息应可搜');
+  } finally { store.close(); }
+});
+
 await t.test('R-14 节点来源：新节点带 session，旧节点计入无来源', async () => {
   const store = new Store(':memory:');
   try {
@@ -1996,7 +2057,7 @@ await t.test('M-2/M-4 升级：先备份、只补列、不再自动标敏感', a
   raw.close();
   const upgraded = new Store(db8);
   try {
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 12, '应升到 12');
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 13, '应升到 13');
     assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node').get().c, count, '条数不能变');
     assert.equal(upgraded.nodeRow('m-device').sensitive, false, '迁移不该自动把设备编号标成敏感');
     assert.equal(upgraded.db.prepare('SELECT COUNT(*) AS c FROM node WHERE sensitive=1').get().c, 0, '1000 条设备编号不该被回填成敏感');

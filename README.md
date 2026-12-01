@@ -58,7 +58,7 @@ dsh plugin --profile desktop add "$PWD"
 - **精确 grep**（`soul_grep`）：按字面量或正则找路径、错误码、命令和行号，只回 seq 与命中行片段，不把整段正文塞进上下文；可用 `countOnly` 先数命中，再用 `cursor` 翻页。
 - **检索有预算**（`memory.retrievalCalls` / `memory.retrievalBytes`）：每轮默认最多 3 次、约 12KB；连续两次零命中会要求停止换词重搜。
 - **出口统一脱敏**：原文检索、grep、expand 三个出口都过同一套 private / PII / 凭据检查；原文索引默认本地保留 90 天、外部转录 7 天（`memory.spanRetentionDays` / `memory.externalRetentionDays`）。
-- **账本是原文，索引可重建**：span 索引只是派生数据，删了不丢历史；`memory_reindex` 从本项目会话账本重灌，`memory_doctor` 报账本会话数、已索引会话数、有效事件与覆盖率；索引有 20000 条上限，被上限挤出的旧会话仍留在账本里，不算缺失，重建也不能突破上限；`soul_expand` 传 `session` 可读历史会话，仍然只限本项目、仍然脱敏。
+- **账本是原文，索引可重建**：span 索引只是派生数据，删了不丢历史；`memory_reindex` 从本项目会话账本重灌，`memory_doctor` 报账本会话数、已索引会话数、有效事件与覆盖率；索引默认保留 60000 条（约 330MB，`memory.maxSpans` 可调），被上限挤出的旧会话仍留在账本里，不算缺失，重建也不能突破上限；系统提示每轮重复、体量大，按设计不进索引，FTS 也不再复制一份正文；`soul_expand` 传 `session` 可读历史会话，仍然只限本项目、仍然脱敏。
 - **每条结果带置信度**：`soul_recall` / `soul_grep` 返回 `confidence`（strong / weak / none）与 `whatMissing`；`none` 不返回 top1，只有图谱摘要时明确写「没查原文」。节点带来源会话，出口标 `[账本]` / `[摘要]` / `[推断]`。
 - **回合日志**（`memory.turnLog`）：每轮只要有记忆写入，就在 `$DSH_HOME/memory/turns/YYYYMMDD.md` 记一行；闲聊不记。
 - **个人信息默认只标记**：身份证号、手机号、带标签的病历号/患者姓名在归档与图谱里标为敏感，正文照常保存，注入与检索只露标题；确需查看用 `memory_read`。不做全量打码，避免毁掉医疗材料。误标可用 `memory_sensitive` 的 `list` / `unsensitive` 按条撤销，撤销后重新进入注入与检索。
@@ -246,7 +246,7 @@ dsh plugin --profile desktop add "$PWD"
 | `soul_recall` | 从会话图谱/历史原文/其他 AI 工具的转录里回捞（每条带 `evidence`：原文副本 / 图谱摘要 / 关联推断） | `query`、`k?`、`source?`（auto/quote/graph/external） |
 | `soul_grep` | 精确检索会话原文：按字面量或正则找路径、错误码、命令、行号，只返回 seq 与短片段；要逐字原文再用 `soul_expand` | `query`、`regex?`、`scope?`（project/session/external）、`limit?`（默认 3，上限 5）、`context?`、`countOnly?`、`cursor?` |
 | `soul_expand` | 按 seq 区间展开原文（默认 2000 字节 / 200 条，上限 20000 / 1000）；传 `session` 可展开本项目账本里的历史会话；首条事件被裁剪时用 `from=resume.seq` + `offset=resume.offset` 续读，其他截断用 `from=to+1`；零预算返回的 `next` 即续读起点 | `from`、`to`（必填，0–1000000）；`limit?`、`maxEvents?`、`offset?`（默认 2000 / 200 / 0）、`session?` |
-| `memory_reindex` | 从本项目会话账本重建 span 索引：清空旧索引后逐会话重灌，返回会话数、事件数、`generated`/`retained`/`evicted` 与覆盖率；索引上限 20000 条，被挤出的旧会话仍在账本里、单独计入 `evicted`，`missing` 只指真正没读成的会话 | `maxSessions?`（默认 1000）、`maxEvents?`（默认 200000） |
+| `memory_reindex` | 从本项目会话账本重建 span 索引：清空旧索引后逐会话重灌，返回会话数、事件数、`generated`/`retained`/`evicted` 与覆盖率；索引默认上限 60000 条（`memory.maxSpans`），系统提示不进索引；被挤出的旧会话仍在账本里、单独计入 `evicted`，`missing` 只指真正没读成的会话 | `maxSessions?`（默认 1000）、`maxEvents?`（默认 200000） |
 | `code_explore` | 在仓库的代码索引里查符号/文件/功能：返回源码片段、入口与调用关系，替代「先 grep 再逐个翻文件」 | `query`、`repo?`、`maxBlocks?`（默认 3、上限 6）、`maxChars?` |
 | `code_impact` | 查符号或文件的影响半径：谁依赖它、调用关系，改动前判断波及面 | `symbol?`、`file?`（二选一）、`repo?`、`depth?`（默认 3）、`maxChars?` |
 
@@ -468,7 +468,7 @@ node scripts/export-memory-md.mjs --help
 npm test          # 全部自检脚本；任何一项失败即非零退出
 ```
 
-自检脚本随包发布在 `scripts/` 下：核心层 133 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 27 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 404 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接/账本重建的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
+自检脚本随包发布在 `scripts/` 下：核心层 136 项、编码层 14 项、踩坑层 16 项、记住意图 30 项、事件重放 11 项、billion-context 桥接 14 项、修复项回归 26 项、记忆分级 16 项、规则晋升 15 项、设置页 27 项、备份/回合日志 5 项、记忆体检 5 项、外部转录 6 项、记忆主题 4 项、评审 brief 5 项、代码图谱 17 项、问题账本 9 项、导出与复核 7 项、证据与清单 16 项、项目交接卡 5 项、敏感复核 6 项、离线体检报告 6 项、结构化冲突 4 项、领域别名 5 项、上线闸门 2 项，共 407 项断言，覆盖写入/检索/取代/守卫/快照/索引锁/并发/缓存失效/桥接/账本重建的边界情况。单跑某一个：`node scripts/dsh-memory-audit.mjs`。
 
 ---
 

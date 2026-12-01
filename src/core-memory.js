@@ -1557,12 +1557,13 @@ async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes, r
           const events = cov?.consideredEvents
           const missing = Array.isArray(cov?.missing) ? cov.missing : []
           const reachedCap = cov?.reachedCap === true
-          const cap = cov?.cap ?? 20000
+          const cap = cov?.cap ?? 60000
           const generated = cov?.generated
           const evicted = cov?.evicted ?? 0
           const evictedSessions = cov?.evictedSessionCount ?? 0
           const truncated = cov?.truncated === true
           const unprocessed = cov?.unprocessed ?? 0
+          const systemPrompts = cov?.systemPrompts ?? 0
           const ok = truncated ? false : reachedCap ? missing.length === 0 : (typeof ratio === 'number' && ratio >= 80)
           let detail
           let fix
@@ -1574,11 +1575,13 @@ async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes, r
             detail = `本次重建只处理 ${report.sessions ?? '?'} 个会话 / ${events ?? '?'} 条事件，账本还有 ${unprocessed} 个会话没读（达到本次上限）；索引保留 ${cov?.retained ?? '?'} / ${generated ?? '?'} 条`
             fix = '用更大的 maxSessions 与 maxEvents 再跑一次 memory_reindex；账本原文件不会被改动'
           } else if (reachedCap) {
-            detail = `账本 ${st.ledgerSessions ?? '?'} 个会话；索引保留 ${cov?.retained ?? '?'} / ${generated ?? '?'} 条（上限 ${cap}），约 ${ratio ?? '?'}% 有效事件；${evicted} 条、${evictedSessions} 个会话被上限挤出，不是账本丢失`
+            detail = `账本 ${st.ledgerSessions ?? '?'} 个会话；索引保留 ${cov?.retained ?? '?'} / ${generated ?? '?'} 条（上限 ${cap}），约 ${ratio ?? '?'}% 有效事件；${evicted} 条、${evictedSessions} 个会话被上限挤出，不是账本丢失` +
+              (systemPrompts ? `；系统提示 ${systemPrompts} 条按设计不进索引（原文在账本）` : '')
             fix = missing.length ? '有会话没写进索引，可用 memory_reindex 再跑一次；上限仍会把较早会话留在账本里' : ''
           } else {
             detail = `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；有效事件 ${events ?? '?'}，覆盖率 ${ratio ?? '?'}%` +
-              (missing.length ? `；缺 ${missing.slice(0, 3).join('、')}` : '')
+              (missing.length ? `；缺 ${missing.slice(0, 3).join('、')}` : '') +
+              (systemPrompts ? `；系统提示 ${systemPrompts} 条按设计不进索引（原文在账本）` : '')
             fix = ok ? '' : '用 memory_reindex 从账本重建；账本原文件不会被改动'
           }
           add('retrieval.coverage', ok, detail, fix);

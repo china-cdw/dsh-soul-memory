@@ -123,6 +123,9 @@ export function settings(input = {}) {
       // 冲突候选：默认开；只用确定性规则，不自动取代；关掉时不注册工具。
       conflicts: boolean(input.memory?.conflicts, true, 'memory.conflicts'),
       maxNodes: integer(input.memory?.maxNodes, 500, 50, 5000, 'memory.maxNodes'),
+      // 原文索引条数上限（派生的，删了可重建）。默认 6 万条：本机实测 6 万条约 330MB，
+      // 与旧版 2 万条（含重复正文的 FTS）体积相当。调高要自己承担磁盘，调低可省空间。
+      maxSpans: integer(input.memory?.maxSpans, 60000, 1000, 500000, 'memory.maxSpans'),
       verifyArtifacts: boolean(input.memory?.verifyArtifacts, true, 'memory.verifyArtifacts'),
       // Off by default, deliberately: it changes what the model sees every turn, and a
       // scheduling policy that has not been observed on real sessions is a hypothesis, not a
@@ -257,8 +260,8 @@ const tools = [
   },
   {
     name: 'memory_reindex',
-    description: '从本机会话账本重建当前项目的原文索引。索引是派生数据：删掉或过期不会丢历史，重建后会重新可检索。只处理当前项目、只读账本，不调用模型。',
-    notes: '写操作（重建 span 索引）；不调用模型、不花钱；重建期间旧索引先清空，失败会明确报错。',
+    description: '从本机会话账本重建当前项目的原文索引。索引是派生数据：删掉或过期不会丢历史，重建后会重新可检索。只处理当前项目、只读账本，不调用模型。系统提示每轮重复、体量大，按设计不进索引。',
+    notes: '写操作（重建 span 索引）；不调用模型、不花钱；重建期间旧索引先清空，失败会明确报错。索引上限由 memory.maxSpans 控制，默认 6 万条。',
     properties: {
       maxSessions: int('可选：最多重灌多少个会话，默认 1000', { minimum: 1, maximum: 1000 }),
       maxEvents: int('可选：最多重灌多少条事件，默认 200000', { minimum: 1000, maximum: 200000 }),
@@ -498,7 +501,7 @@ export function apply(ctx, input = {}) {
   })
 
   try {
-    store = new Store(config.database, { maxNodes: config.memory.maxNodes, spanRetentionDays: config.memory.spanRetentionDays, externalRetentionDays: config.memory.externalRetentionDays })
+    store = new Store(config.database, { maxNodes: config.memory.maxNodes, maxSpans: config.memory.maxSpans, spanRetentionDays: config.memory.spanRetentionDays, externalRetentionDays: config.memory.externalRetentionDays })
   } catch (e) {
     console.error('dsh-soul-memory: 图谱库打开失败，已降级为纯文件记忆（MEMORY.md / notes / 编码规范 / 踩坑记录仍可用）：' + (e?.message ?? e))
     // 立即把环境变量还原：init 里改过它，若留着，同进程其他读它的代码会一直指向这个打不开的库。
