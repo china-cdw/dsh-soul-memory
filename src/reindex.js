@@ -7,6 +7,7 @@
 // 只做本项目：ledger.js 会校验 header.cwd；外部 agent 的会话不在这里重灌。
 
 import { listLedgerSessions, readSessionLedger } from './ledger.js'
+import { MAX_SPANS_PER_SCOPE } from './store.js'
 import { textOfEvent } from './session-search.js'
 import { segment } from './span-index.js'
 import { stripPrivate } from './memory/private.js'
@@ -50,15 +51,25 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
     events: 0,
     empty: 0,
     spans: 0,
+    retained: 0,
+    evicted: 0,
+    evictedSessions: [],
+    evictedSessionCount: 0,
+    unprocessed: 0,
+    cap: MAX_SPANS_PER_SCOPE,
+    reachedCap: false,
     missing: [],
     truncated: false,
   }
+  const seen = new Set()
+  const written = new Set()
   store.clearSpans(scope)
   for (const item of sessions) {
     if (report.sessions >= maxSessions) { report.truncated = true; break }
     if (report.events >= maxEvents) { report.truncated = true; break }
     let ledger
     try { ledger = readSessionLedger(item.session, { cwd }) } catch { report.skipped++; report.missing.push(item.session); continue }
+    seen.add(item.session)
     const { rows, empty } = rowsOf(ledger)
     let take = rows
     if (report.events + rows.length > maxEvents) {
@@ -68,6 +79,7 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
     for (let i = 0; i < take.length; i += 400) {
       report.spans += store.putSpans(scope, item.session, take.slice(i, i + 400), { prune: false })
     }
+    if (take.length) written.add(item.session)
     const lastSeq = ledger.events.length ? Number(ledger.events[ledger.events.length - 1].seq) : -1
     if (lastSeq >= 0) store.setSpanWatermark(scope, item.session, lastSeq)
     report.sessions += 1
@@ -79,8 +91,16 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
   // 条数上限仍保留，避免一个项目无限增长。
   store.pruneSpans(scope, undefined, { retentionDays: 0, externalRetentionDays: 0 })
   const coverage = store.spanCoverage(scope)
-  const indexedSessions = new Set(store.spanSessions(scope).map(row => row.session))
-  for (const item of sessions) if (!indexedSessions.has(item.session)) report.missing.push(item.session)
+  const retainedSessions = new Set(store.spanSessions(scope).map(row => row.session))
+  // 条数上限会把较早会话挤出索引；那是“已重建但没保留”，不是“没重建”。
+  for (const session of written) if (!retainedSessions.has(session)) report.evictedSessions.push(session)
+  report.unprocessed = Math.max(0, sessions.length - seen.size)
+  report.retained = coverage.spans
+  report.evicted = Math.max(0, report.spans - coverage.spans)
+  report.reachedCap = report.retained >= MAX_SPANS_PER_SCOPE || report.evicted > 0
+  report.missing = [...new Set(report.missing)].slice(0, 20)
+  report.evictedSessionCount = report.evictedSessions.length
+  report.evictedSessions = report.evictedSessions.slice(0, 20)
   const total = report.events + report.empty
   const out = {
     ...report,
@@ -88,8 +108,16 @@ export function reindexFromLedger(store, scope, { cwd = process.cwd(), maxSessio
       ...coverage,
       ledgerSessions: sessions.length,
       consideredEvents: total,
-      ratio: total ? Math.round((report.spans / total) * 1000) / 10 : null,
-      missing: [...new Set(report.missing)].slice(0, 20),
+      generated: report.spans,
+      retained: coverage.spans,
+      cap: MAX_SPANS_PER_SCOPE,
+      reachedCap: report.reachedCap,
+      evicted: report.evicted,
+      evictedSessionCount: report.evictedSessionCount,
+      evictedSessions: report.evictedSessions,
+      unprocessed: report.unprocessed,
+      ratio: total ? Math.round((coverage.spans / total) * 1000) / 10 : null,
+      missing: report.missing,
     },
     at: Date.now(),
   }

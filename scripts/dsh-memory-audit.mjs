@@ -1898,6 +1898,35 @@ await t.test('R-13 重建：reindexFromLedger 清空旧 span 并从账本重灌'
   } finally { store.close(); }
 });
 
+await t.test('R-13b 重建：条数上限算挤出，不算缺失', async () => {
+  const cwd = join(home.dir, 'proj-cap');
+  const writeLedger = async (sid, createdAt, count, prefix) => {
+    const dir = join(home.dir, 'sessions', projectFolder(cwd), sid);
+    await mkdir(dir, { recursive: true });
+    const lines = [JSON.stringify({ type: 'session', cwd, createdAt })];
+    for (let i = 1; i <= count; i++) {
+      lines.push(JSON.stringify({ seq: i, type: 'user/message', time: 1000 + i, data: { message: { content: [{ type: 'text', text: prefix + ' 第' + i + '条 唯一文本 ' + i }] } } }));
+    }
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines.join('\n') + '\n')));
+  };
+  await writeLedger('session-old', 1, 100, '旧会话');
+  await writeLedger('session-new', 2, 20000, '新会话');
+  const store = new Store(':memory:');
+  try {
+    const out = reindexFromLedger(store, 'project:cap', { cwd });
+    assert.equal(out.sessions, 2, '两个会话都应重灌：' + JSON.stringify(out).slice(0, 400));
+    assert.equal(out.missing.length, 0, '上限挤出不应算缺失：' + JSON.stringify(out.missing));
+    assert.equal(out.retained, 20000, '应保留上限条数：' + out.retained);
+    assert.ok(out.spans > 20000, '应写入超过上限：' + out.spans);
+    assert.ok(out.evicted > 0, '应报告被挤出的条数：' + out.evicted);
+    assert.equal(out.reachedCap, true, '应标记已达上限');
+    assert.ok(out.evictedSessions.includes('session-old'), '最早会话应记为挤出：' + JSON.stringify(out.evictedSessions));
+    assert.equal(out.evictedSessionCount, 1, '应单独统计被挤出的会话数：' + out.evictedSessionCount);
+    assert.equal(out.unprocessed, 0, '所有会话都应被处理：' + out.unprocessed);
+    assert.equal(out.coverage.missing.length, 0, 'coverage 也不该报缺失');
+    assert.ok(out.coverage.ratio < 100, '覆盖率应按保留条数算：' + out.coverage.ratio);
+  } finally { store.close(); }
+});
 await t.test('R-14 节点来源：新节点带 session，旧节点计入无来源', async () => {
   const store = new Store(':memory:');
   try {

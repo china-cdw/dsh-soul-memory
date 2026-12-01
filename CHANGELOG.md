@@ -1,5 +1,11 @@
 # 变更日志
 
+## 0.4.32
+
+- 修覆盖率口径：`memory_reindex` 报告新增 `generated` / `retained` / `evicted` / `evictedSessionCount` / `unprocessed` / `reachedCap`；`missing` 只表示真正没写入或读失败的会话，被 20000 条索引上限挤出的会话单独列在 `evictedSessions`，不再误报缺失。
+- `memory_doctor` 达到上限时说明「索引保留 X / Y 条（上限 20000），约 Z% 有效事件；N 条、M 个会话被上限挤出，不是账本丢失」；只有真正缺失才建议重建。本次重建被 `maxSessions` / `maxEvents` 截断时，提示调大上限再跑一次。
+- 测试：新增 R-13b（两会话、旧 100 条 + 新 20000 条，断言 `missing=0`、`retained=20000`、`evicted>0`、`reachedCap=true`），核心层 132 → 133 项，共 25 组 404 项。
+
 ## 0.4.31
 
 - 账本成为可核对的原文来源：新增 `src/ledger.js` 只读读取本项目会话账本（多 zstd frame、cwd 校验、坏行跳过）；`soul_expand` 新增 `session` 参数，可以展开历史会话的原话，仍然只允许本项目、仍然走 private/PII/凭据脱敏与字节预算。

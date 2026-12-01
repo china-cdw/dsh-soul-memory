@@ -1552,15 +1552,36 @@ async function doctor(graphStats, agent, bridge, graphNodes, listRetiredNodes, r
         if (!st) add('retrieval.coverage', true, '未接入检索层')
         else {
           const report = st.report
-          const ratio = report?.coverage?.ratio
-          const events = report?.coverage?.consideredEvents
-          const missing = Array.isArray(report?.coverage?.missing) ? report.coverage.missing : []
-          add('retrieval.coverage', typeof ratio === 'number' && ratio >= 80,
-            report
-              ? `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；有效事件 ${events ?? '?'}，覆盖率 ${ratio ?? '?'}%`
-              : `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；还没跑过 memory_reindex，事件覆盖率未知` +
-                (missing.length ? `；缺 ${missing.slice(0, 3).join('、')}` : ''),
-            typeof ratio === 'number' && ratio >= 80 ? '' : '用 memory_reindex 从账本重建；账本原文件不会被改动');
+          const cov = report?.coverage
+          const ratio = cov?.ratio
+          const events = cov?.consideredEvents
+          const missing = Array.isArray(cov?.missing) ? cov.missing : []
+          const reachedCap = cov?.reachedCap === true
+          const cap = cov?.cap ?? 20000
+          const generated = cov?.generated
+          const evicted = cov?.evicted ?? 0
+          const evictedSessions = cov?.evictedSessionCount ?? 0
+          const truncated = cov?.truncated === true
+          const unprocessed = cov?.unprocessed ?? 0
+          const ok = truncated ? false : reachedCap ? missing.length === 0 : (typeof ratio === 'number' && ratio >= 80)
+          let detail
+          let fix
+          if (!report) {
+            detail = `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；还没跑过 memory_reindex，事件覆盖率未知` +
+              (missing.length ? `；缺 ${missing.slice(0, 3).join('、')}` : '')
+            fix = '用 memory_reindex 从账本重建；账本原文件不会被改动'
+          } else if (truncated) {
+            detail = `本次重建只处理 ${report.sessions ?? '?'} 个会话 / ${events ?? '?'} 条事件，账本还有 ${unprocessed} 个会话没读（达到本次上限）；索引保留 ${cov?.retained ?? '?'} / ${generated ?? '?'} 条`
+            fix = '用更大的 maxSessions 与 maxEvents 再跑一次 memory_reindex；账本原文件不会被改动'
+          } else if (reachedCap) {
+            detail = `账本 ${st.ledgerSessions ?? '?'} 个会话；索引保留 ${cov?.retained ?? '?'} / ${generated ?? '?'} 条（上限 ${cap}），约 ${ratio ?? '?'}% 有效事件；${evicted} 条、${evictedSessions} 个会话被上限挤出，不是账本丢失`
+            fix = missing.length ? '有会话没写进索引，可用 memory_reindex 再跑一次；上限仍会把较早会话留在账本里' : ''
+          } else {
+            detail = `账本 ${st.ledgerSessions ?? '?'} 个会话 / 已索引 ${st.indexedSessions} 个；有效事件 ${events ?? '?'}，覆盖率 ${ratio ?? '?'}%` +
+              (missing.length ? `；缺 ${missing.slice(0, 3).join('、')}` : '')
+            fix = ok ? '' : '用 memory_reindex 从账本重建；账本原文件不会被改动'
+          }
+          add('retrieval.coverage', ok, detail, fix);
           add('retrieval.sources', st.nodesWithoutSession === 0,
             st.nodesWithoutSession ? `${st.nodesWithoutSession} 个旧节点没有来源会话，不能当已验证` : '图谱节点都带来源会话',
             st.nodesWithoutSession ? '旧节点不能补造来源；新节点会自动记录，重要结论可用 memory_core 重写一次' : '');
