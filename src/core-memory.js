@@ -674,18 +674,6 @@ function renderSectionText() {
       coreNote = '\n（核心记忆超出 ' + CORE_BUDGET + ' 字预算，尾部 ' + cut + ' 字本轮没有注入；' +
         '全文仍在 ' + corePath() + '，请用 memory_core 精简到预算内）';
     }
-    let notes = [];
-    const indexRaw = readFileLoose(indexPath());
-    if (indexRaw) {
-      const parsed = safeJson(indexRaw, null);
-      if (parsed && Array.isArray(parsed.notes)) notes = parsed.notes.filter((n) => n && typeof n.id === 'string').sort(noteSort);
-    }
-    // 标题/标签来自用户输入，注入系统提示前必须过 sanitize（防 {{ }} 模板插值注入）。
-    const recent = notes.filter((n) => !n.sensitive && !n.missing).slice(0, 12).map((n) =>
-      '- [' + sanitize(n.id) + '] ' + sanitize(n.title) +
-      ((n.tags && n.tags.length) ? '  #' + n.tags.map((t) => sanitize(t)).join(' #') : '') +
-      (n.supersededBy ? '（已被取代）' : '')
-    ).join('\n');
     const persona = buildPersonaText();
     // 称呼是界面设置的一部分（设置 → 灵魂记忆 → 称呼），但它要影响每个会话的语气。
     const nickname = readUiSettings().nickname;
@@ -701,9 +689,6 @@ function renderSectionText() {
       coreNote,
       ...(persona ? ['', '## 回复风格（用户设置）', sanitize(persona)] : []),
       '',
-      '## 最近归档记忆（新→旧，最多 12 条）',
-      recent || '（暂无归档记忆）',
-      '',
       '## 使用政策',
       '- 当用户表达长期偏好、纠正你的做法、给出长期有效的环境/项目事实或重要决策时：立即用 memory_write（归档）或 memory_core（核心）保存，不要等用户要求。',
       '- 保存的内容必须自包含：未来会话看不到当前对话，要写清楚背景。',
@@ -716,6 +701,37 @@ function renderSectionText() {
   } catch {
     return '（跨会话记忆：暂不可用）';
   }
+}
+
+// 「最近归档记忆」单独成节（order 936）：它每写一条笔记就变，挂在 recall 节（order 60）里
+// 会把后面所有节的缓存前缀一起打断。拆出去以后，recall 只在核心记忆/风格变化时才重建。
+let notesCache = null; // { key, text }
+
+function renderNotesText() {
+  try {
+    const indexRaw = readFileLoose(indexPath());
+    const parsed = indexRaw ? safeJson(indexRaw, null) : null;
+    const notes = parsed && Array.isArray(parsed.notes)
+      ? parsed.notes.filter((n) => n && typeof n.id === 'string').sort(noteSort)
+      : [];
+    // 标题/标签来自用户输入，注入系统提示前必须过 sanitize（防 {{ }} 模板插值注入）。
+    const recent = notes.filter((n) => !n.sensitive && !n.missing).slice(0, 8).map((n) =>
+      '- [' + sanitize(n.id) + '] ' + sanitize(n.title) +
+      ((n.tags && n.tags.length) ? '  #' + n.tags.map((t) => sanitize(t)).join(' #') : '') +
+      (n.supersededBy ? '（已被取代）' : '')
+    ).join('\n');
+    return ['## 最近归档记忆（新→旧，最多 8 条）', '', recent || '（暂无归档记忆）'].join('\n');
+  } catch {
+    return '';
+  }
+}
+
+function buildNotesText() {
+  const key = fileStamp(indexPath());
+  if (notesCache && notesCache.key === key) return notesCache.text;
+  const text = renderNotesText();
+  notesCache = { key, text };
+  return text;
 }
 
 // 正文缓存：搜索与查重不再每条笔记每次读盘。
@@ -2541,6 +2557,14 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     // 记忆正文可能包含 {{...}}；关掉模板插值，避免用户内容被当成提示模板执行。
     interpolate: false,
     text: () => buildSectionText(),
+  });
+
+  // 归档索引单独一节：写一条笔记只重建这一节，recall 的缓存前缀不受影响。
+  if (core) ctx.systemPrompt.section({
+    name: 'dsh-soul-memory:notes',
+    order: 936,
+    interpolate: false,
+    text: () => buildNotesText(),
   });
 
   // 设置页读写接口：风格页经同源 fetch 调用。webServer 是可选依赖。

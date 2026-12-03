@@ -234,5 +234,22 @@ await t.test('route 标上强制级别，list 区分已强制与还只是线索'
   assert.equal((await listLessons()).length, 2);
 });
 
+await t.test('注入按指纹过滤 run_code 噪音，真教训与已强制的保留', async () => {
+  const rows = [
+    { fp: 'noise1', tool: 'run_code', error: 'Error: code run failed (invalid-output): program completion must be lossless JSON', ok: '', count: 3, at: 1 },
+    { fp: 'noise2', tool: 'run_code', error: 'Error: code run failed (timeout): execution budget exceeded', ok: '', count: 4, at: 2 },
+    { fp: 'real1', tool: 'run_code', error: "Error: Cannot find module 'x'", ok: '改成相对路径', count: 2, at: 3 },
+    { fp: 'routed1', tool: 'run_code', error: 'Error: code run failed (timeout): 慢查询', ok: '', count: 9, at: 4, level: 'check', enforce: 'scripts/x.mjs' },
+    { fp: 'shell1', tool: 'ops_bash', error: 'timeout', ok: '', count: 1, at: 5 },
+  ]
+  const text = buildLessonsText(rows, { budget: 4000, limit: 10 })
+  assert.ok(!/invalid-output|lossless JSON/.test(text), '噪音不该进注入：' + text)
+  assert.ok(!/execution budget exceeded/.test(text), '超时噪音不该进注入：' + text)
+  assert.match(text, /Cannot find module/, '真教训被埋了：' + text)
+  assert.match(text, /慢查询/, '已强制的记录不该被筛：' + text)
+  assert.match(text, /已强制\(检查\)/, '已强制的记录应带级别：' + text)
+  assert.match(text, /\[ops_bash\] timeout/, '非 run_code 的记录不受影响：' + text)
+});
+
 const result = t.finish();
 process.exit(result.fail ? 1 : 0);

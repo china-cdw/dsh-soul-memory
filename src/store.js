@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { hash, id, day, clean, bounded, redact, redactData, redactText, terms as termSet, sameTask } from './util.js'
 import { segment } from './span-index.js'
@@ -31,7 +31,7 @@ const parseJson = (value, fallback) => {
  * - `ledger` is append-only: every adoption must be explainable after the fact.
  */
 export class Store {
-  constructor(path, { now = Date.now, maxNodes = 500, maxSpans = MAX_SPANS_PER_SCOPE, spanRetentionDays = 0, externalRetentionDays = 0 } = {}) {
+  constructor(path, { now = Date.now, maxNodes = 500, maxSpans = MAX_SPANS_PER_SCOPE, spanRetentionDays = 0, externalRetentionDays = 0, readOnly = false } = {}) {
     this.path = path
     this.now = now
     this.spanRetentionDays = spanRetentionDays
@@ -42,17 +42,48 @@ export class Store {
     // The configured cap, so the automatic prune after every write honours `memory.maxNodes`
     // instead of a hard-coded 500 that only `/mem prune` could override.
     this.maxNodes = maxNodes
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
-    this.db = new DatabaseSync(path)
+    if (path !== ':memory:' && !readOnly) mkdirSync(dirname(path), { recursive: true })
+    this.readOnly = readOnly
+    if (readOnly && path !== ':memory:' && !existsSync(path)) {
+      throw new Error('记忆库不存在（' + path + '）：先启动一次 DSH 让它建库，再连只读出口。')
+    }
+    // 只读出口给外部工具用（MCP 子进程）。
+    // 注意：WAL 库在 -shm 不存在时（DSH 没在运行），SQLite 的只读打开会直接报 SQLITE_CANTOPEN。
+    // 这里不回退到读写连接：那会建 -shm、必要时 checkpoint，文件层面就不再是只读，
+    // 与「只读出口不写库」的承诺不符。宁可报错，让用户先打开一次 DSH。
+    if (readOnly) {
+      try {
+        this.db = new DatabaseSync(path, { readOnly: true })
+      } catch (error) {
+        throw new Error('记忆库打不开（' + path + '）：WAL 的 -shm 可能缺失或库正被占用。先在 DSH 里打开一次，再连只读出口。原始错误：' + (error?.message ?? error))
+      }
+    } else {
+      this.db = new DatabaseSync(path)
+    }
     // 200ms 在单个 DSH 进程里够用（同一连接串行执行），但多开一个 DSH、或用外部工具
     // 连同一个库（sqlite3 CLI、备份脚本）时太短：写入会直接抛 SQLITE_BUSY。
     // 5s 是 SQLite 常用的等待上限，正常路径永远不会等这么久。
-    this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`)
+    // 只读连接上 journal_mode=WAL 需要写权限，会直接抛错，所以整条 PRAGMA 要分开：
+    // 只读只设会话级的等待与约束，不碰 journal 模式、也不开自动覆盖删除。
+    this.db.exec(readOnly
+      ? 'PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;'
+      : 'PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;')
+    // query_only 只加在只读路径上：readOnly 打不开会直接抛错，不再退回读写连接，没有第二条路径要拦。
+    if (readOnly) this.db.exec('PRAGMA query_only=ON;')
     const version = this.db.prepare('PRAGMA user_version').get().user_version
     if (version > SCHEMA_VERSION) {
       this.db.close()
       throw new Error(`数据库版本 ${version} 高于插件支持的 ${SCHEMA_VERSION}（${path}）`)
     }
+    // 只读连接不跑迁移，版本旧了就一直旧着：与其让每次查询各自报「no such column」，
+    // 不如启动就说清楚要先去 DSH 里升级一次。
+    if (readOnly && version !== SCHEMA_VERSION) {
+      this.db.close()
+      throw new Error(`记忆库版本 ${version} 与插件支持的 ${SCHEMA_VERSION} 不一致（${path}）：先在 DSH 里打开一次让它升级，再连只读出口。`)
+    }
+    // 只读连接到此为止：迁移、备份、建表、ALTER 全部跳过。外部进程一启动就抢写锁，
+    // 最坏会让 DSH 那边卡 5 秒或直接 SQLITE_BUSY；版本落后就交给 DSH 下次启动升级。
+    if (readOnly) return
     try {
       // 升级前先整库备份：schema 9 的自动回填已经证明「先改再想」不可逆，备份失败就不迁移。
       if (path !== ':memory:' && version > 0 && version < SCHEMA_VERSION) this.backupBeforeMigration(version)

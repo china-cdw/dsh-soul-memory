@@ -3,7 +3,7 @@
 // 运行：node scripts/dsh-memory-audit.mjs
 // 环境：临时 DSH_HOME（不会碰真实记忆）。
 import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { join } from 'node:path';
 import { assert, callTool, makeCtx, makeHome, suite, waitFor } from './_testkit.mjs';
@@ -113,7 +113,14 @@ await t.test('写入记忆：id 带 6 位随机后缀，文件与索引一致', 
 });
 
 await t.test('注入节里的标题/标签已 sanitize，且不含裸 {{', async () => {
-  const text = await ctx1.sections[0].text();
+  // 归档索引已单独成节（order 936），断言要扫全部注入节，不能只看第一节。
+  const text = (await Promise.all(ctx1.sections.map((section) => section.text()))).join('\n');
+  const notesSection = ctx1.sections.find((section) => section.name === 'dsh-soul-memory:notes');
+  const recallSection = ctx1.sections.find((section) => section.name === 'dsh-soul-memory:recall');
+  assert.ok(notesSection, '未注册归档索引节');
+  assert.match(await notesSection.text(), /注入测试/, '归档标题应出现在 notes 节');
+  if (recallSection) assert.doesNotMatch(await recallSection.text(), /最近归档记忆/, '归档索引不该回到 recall 节');
+  // 上面两条各查各的节：并集断言会让「标题同时混进 recall 节」也通过。
   assert.ok(text.includes('{ {danger}} 注入测试'), '标题没有被拆开：' + text.slice(0, 400));
   assert.ok(text.includes('#tag{ {x}}'), '标签没有被拆开');
   assert.ok(!text.includes('{{danger}}'), '注入节仍含裸模板语法');
@@ -162,7 +169,7 @@ await t.test('敏感内容落盘但隐藏正文、不进注入节', async () => 
   const index = await readIndex();
   const note = index.notes.find((n) => n.title === '凭据形状测试');
   assert.ok(note && note.sensitive === true);
-  const section = await ctx1.sections[0].text();
+  const section = (await Promise.all(ctx1.sections.map((s) => s.text()))).join('\n');
   assert.ok(!section.includes('凭据形状测试'), '敏感条目标题出现在注入节');
   const search = await callTool(tools1, 'memory_search', { query: '凭据 形状' });
   assert.match(search, /敏感内容已隐藏/);
@@ -1626,6 +1633,54 @@ await t.test('R-2 检索：三个词优先 AND，零结果再退 OR', async () =
   } finally { store.close(); }
 });
 
+await t.test('R-2b MMR：同一件事说三遍不占满三条，重排不抛错', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:mmr';
+    store.putSpans(scope, 's-m1', [
+      { seq: 1, kind: 'x', text: 'deploy ok 部署完成，日志一致', hash: 'r-m1' },
+      { seq: 2, kind: 'x', text: 'deploy ok 部署完成，日志一致', hash: 'r-m2' },
+      { seq: 3, kind: 'x', text: 'deploy ok 部署完成，日志一致', hash: 'r-m3' },
+      { seq: 4, kind: 'x', text: 'deploy 失败：module loader 找不到 entry', hash: 'r-m4' },
+    ]);
+    const out = searchIndex(store, scope, 'deploy', { limit: 3 });
+    assert.equal(out.spans.length, 3, '取数上限不该被重排改掉：' + JSON.stringify(out.spans));
+    assert.ok(out.spans.some((row) => /module loader/.test(row.text)), '不同内容应被 MMR 提上来：' + JSON.stringify(out.spans.map((row) => row.text)));
+  } finally { store.close(); }
+});
+
+await t.test('R-2d 阈值筛空时仍返回前几条，不静默丢结果', async () => {
+  const store = new Store(':memory:');
+  try {
+    const scope = 'project:threshold';
+    // 10 条候选，每条只沾一个查询词：3 个词时 need=2，相关集为空。
+    const rows = []
+    for (let i = 0; i < 10; i += 1) {
+      const word = ['alpha', 'beta', 'gamma'][i % 3]
+      rows.push({ seq: i + 1, kind: 'x', text: word + ' 单独一条候选 ' + i, hash: 'th-' + i })
+    }
+    store.putSpans(scope, 's-th', rows);
+    const out = searchIndex(store, scope, 'alpha beta gamma', { limit: 3 });
+    assert.equal(out.searched.candidates, 10, '候选数应记录：' + JSON.stringify(out.searched));
+    assert.equal(out.spans.length, 3, '阈值筛空时应回退前 3 条，而不是 0 条：' + JSON.stringify(out));
+  } finally { store.close(); }
+});
+
+await t.test('R-2c 只读打开：能检索，且不会顺手建出空库', async () => {
+  const dbPath = join(home.dir, 'ro-evolve.sqlite');
+  const writer = new Store(dbPath);
+  try {
+    writer.putSpans('project:ro', 's-ro', [{ seq: 1, kind: 'x', text: '只读出口能检索这一行', hash: 'r-ro' }]);
+  } finally { writer.close(); }
+  const reader = new Store(dbPath, { readOnly: true });
+  try {
+    const out = searchIndex(reader, 'project:ro', '只读出口', { limit: 3 });
+    assert.ok(out.spans.length > 0, '只读连接应能检索：' + JSON.stringify(out));
+  } finally { reader.close(); }
+  const missing = join(home.dir, 'nope.sqlite');
+  assert.throws(() => new Store(missing, { readOnly: true }), '文件不存在时应直接报错');
+  assert.equal(existsSync(missing), false, '只读打开不能建出空库');
+});
 await t.test('R-3 检索出口：凭据与 PII 不返回原文', async () => {
   const store = new Store(':memory:');
   try {

@@ -71,6 +71,9 @@ export function settings(input = {}) {
     coding: {
       enabled: boolean(input.coding?.enabled, true, 'coding.enabled'),
       budget: integer(input.coding?.budget, 3500, 400, 8000, 'coding.budget'),
+      // 常驻形态：always=整篇注入；ondemand=只注规则主行索引（约 700 字，全文用
+      // coding_rules action=show 取）；off=不注入（工具仍可用）。
+      mode: ['always', 'ondemand', 'off'].includes(input.coding?.mode) ? input.coding.mode : 'ondemand',
     },
     // 自动踩坑记录：工具报错后同会话恢复 → 记一条，注入独立 section。
     lessons: {
@@ -927,7 +930,7 @@ export function apply(ctx, input = {}) {
     // Only the four every-call components are injected, and each is its own context so a
     // stable component keeps its cache prefix while the volatile one changes.
     if (config.enabled && config.injectHarness) {
-      for (const [key, spec, order] of [['C1', COMPONENTS.C1, 900], ['C2', COMPONENTS.C2, 910], ['C4', COMPONENTS.C4, 920], ['C3', COMPONENTS.C3, 950]]) {
+      for (const [key, spec, order] of [['C1', COMPONENTS.C1, 900], ['C2', COMPONENTS.C2, 910], ['C4', COMPONENTS.C4, 920], ['C3', COMPONENTS.C3, 935]]) {
         disposers.push(ctx.systemPrompt.context({
           name: `dsh-soul:${key}`, order, interpolate: false,
           text: ({ agent }) => {
@@ -1121,6 +1124,7 @@ export function apply(ctx, input = {}) {
                   ? { hits: [], neighbours: [], links: 0, spread: 0 }
                   : recall(store, scope, recallQuery, {
                       limit: 6,
+                      constraints: true,
                       dynamicsView: config.memory.dynamics ? memoryView(store, scope, { now: Date.now() }) : null,
                     })
                 let spans = []
@@ -1178,7 +1182,12 @@ export function apply(ctx, input = {}) {
                   evidenceGuide: '原文副本=会话日志的脱敏索引，能定位但可能不是逐字原话（要原话用 soul_expand）；图谱摘要=从对话提炼的节点，可能已被压缩改写；关联推断=图谱多跳关联，未经原文核对。',
                   confidence,
                   ...(whatMissing ? { whatMissing } : {}),
-                  nodes: graph.hits.map(row => ({ ...row, evidence: '图谱摘要', label: '[摘要]' })),
+                  nodes: [
+                    // 约束与词面命中按 id 去重：同一条既被匹配又是约束时，不出两张一样的卡。
+                    ...(graph.constraints ?? []).filter(row => !graph.hits.some(hit => hit.id === row.id))
+                      .map(row => ({ ...row, evidence: '图谱摘要', label: '[约束]', pinned: true })),
+                    ...graph.hits.map(row => ({ ...row, evidence: '图谱摘要', label: '[摘要]' })),
+                  ],
                   neighbours: graph.neighbours.map(row => ({ ...row, evidence: '关联推断', label: '[推断]' })),
                   spans: spans.map(row => ({ ...row, evidence: '原文副本', label: '[账本]' })),
                   coverage: store.spanCoverage(scope),

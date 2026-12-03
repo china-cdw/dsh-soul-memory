@@ -89,10 +89,10 @@ dsh plugin --profile desktop add "$PWD"
 | 层 | 存什么 | 位置 | 注入 | 预算 | 工具 |
 | --- | --- | --- | --- | --- | --- |
 | 核心记忆 | 长期稳定的事实、偏好、环境 | `$DSH_HOME/memory/MEMORY.md` | 每轮，`order 60` | 3000 字 | `memory_core` |
-| 归档笔记 | 需要时才查的经历、结论 | `$DSH_HOME/memory/notes/*.md` | 只注入最近 12 条标题 | — | `memory_write` / `memory_read` / `memory_list` / `memory_search` / `memory_delete` |
+| 归档笔记 | 需要时才查的经历、结论 | `$DSH_HOME/memory/notes/*.md` | 独立一节，`order 936`，只注入最近 8 条标题 | — | `memory_write` / `memory_read` / `memory_list` / `memory_search` / `memory_delete` |
 | 会话图谱 | 约束、决策、产物、历史原文 | `$DSH_HOME/dsh-soul/<profile>/evolve.sqlite` | 每轮注入一段图谱摘要（600 字节）。`order` 是排序权重键：图谱用上游的 `systemPrompt.context`（900–960 权重段），其余三层用 `systemPrompt.section`，两套 API 的权重互不相干 | 600 字节 | `soul_recall` / `soul_expand` |
 | 踩坑记录 | 工具报错 → 后来怎么改对 | `$DSH_HOME/memory/LESSONS.jsonl` | 每轮，`order 62` | 600 字 | `lessons` |
-| 编码规范 | 全局规矩 + 项目规则文件 | `$DSH_HOME/memory/CODING.md` + 项目目录 | 每轮，`order 61` | 3500 字（设置页可调） | `coding_rules` |
+| 编码规范 | 全局规矩 + 项目规则文件 | `$DSH_HOME/memory/CODING.md` + 项目目录 | 默认按需（`coding.mode: ondemand`），`order 61`；设 `always` 则每轮全文 | 3500 字（设置页可调） | `coding_rules` |
 
 > 不想被记住的内容包在 `<private>…</private>` 里：所有写入、会话缓冲、被动抽取、原文索引与回合日志都会在落盘前整段摘掉；整条都是私密段时直接拒写。
 >
@@ -114,7 +114,32 @@ CLAUDE.md
 
 全局 `CODING.md` 优先，项目文件按上面的顺序追加在后面。内容超出预算时会截断并注明；预算默认 3500 字，可在「灵魂记忆 → 规则」里改成 400–8000。
 
+默认 `coding.mode: ondemand`：每轮只注入每条规则的主行，项目规则文件只列文件名并提示用 `coding_rules action=show` 看全文（实测约 1.3K 字，全文约 2.6K）。规则与待批都为空时整节不注入。想要每轮都给全文，把 `coding.mode` 设成 `always`。
+
 ---
+
+### 在别的工具里只读同一份记忆（MCP）
+
+插件自带一个 stdio MCP 服务 `bin/mcp.js`（命令名 `dsh-soul-memory-mcp`），给 Claude Code、Cursor 这类别的工具读同一份记忆库。它**只读**：只有 `soul_recall`、`soul_grep`、`memory_brief` 三个工具，写入仍然只走 DSH。
+
+```json
+{
+  "mcpServers": {
+    "dsh-soul-memory": {
+      "command": "node",
+      "args": [
+        "C:/path/to/dsh-soul-memory/bin/mcp.js",
+        "--db", "C:/Users/you/.dsh/dsh-soul/desktop/evolve.sqlite"
+      ]
+    }
+  }
+}
+```
+
+- 库路径默认按 `DSH_HOME` 与 profile 推断；建议显式传 `--db`，避免子进程没有继承环境变量。
+- 别的工具的工作目录通常不是当前项目，调用时传 `cwd` 才查得到该项目的记忆；空结果会回显 `scope` 与 `cwd` 提醒。
+- 只读连接不会建库：库不存在或 schema 版本比插件新时直接报错，先在 DSH 里打开一次让它建库/升级。
+- 服务不会写 stdout 之外的东西，日志都走 stderr；收到 SIGTERM/SIGINT 会关库退出。
 
 ## 四个关键机制
 
@@ -312,6 +337,7 @@ config:
     maintenance: true       # 每 20 轮去重与边衰减
   coding:
     enabled: true
+    mode: ondemand          # always 每轮注入全文 / ondemand 只注主行 / off 不注入（show 仍可看）
     budget: 3500            # 编码规范注入预算（400–8000；设置页可覆盖）
   lessons:
     enabled: true

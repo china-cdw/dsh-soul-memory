@@ -35,10 +35,10 @@ When three memory plugins each own a slice, the model has to decide "which one s
 | Layer | What it stores | Location | Injection | Budget | Tools |
 | --- | --- | --- | --- | --- | --- |
 | Core memory | Long-lived facts, preferences, environment | `$DSH_HOME/memory/MEMORY.md` | Every turn, `order 60` | 3000 chars | `memory_core` |
-| Archived notes | Experiences and conclusions looked up later | `$DSH_HOME/memory/notes/*.md` | Only the 12 most recent titles | — | `memory_write` / `memory_read` / `memory_list` / `memory_search` / `memory_delete` |
+| Archived notes | Experiences and conclusions looked up later | `$DSH_HOME/memory/notes/*.md` | Its own section, `order 936`; only the 8 most recent titles | — | `memory_write` / `memory_read` / `memory_list` / `memory_search` / `memory_delete` |
 | Session graph | Constraints, decisions, artifacts, raw history | `$DSH_HOME/dsh-soul/<profile>/evolve.sqlite` | 600-byte projection, `order 940` | 600 bytes | `soul_recall` / `soul_expand` |
 | Mistake notes | Tool error → how it was fixed | `$DSH_HOME/memory/LESSONS.jsonl` | Every turn, `order 62` | 600 chars | `lessons` |
-| Coding conventions | Global rules + project rule files | `$DSH_HOME/memory/CODING.md` + project dir | Every turn, `order 61` | 3500 chars (editable in settings) | `coding_rules` |
+| Coding conventions | Global rules + project rule files | `$DSH_HOME/memory/CODING.md` + project dir | On demand by default (`coding.mode: ondemand`), `order 61`; `always` injects everything every turn | 3500 chars (editable in settings) | `coding_rules` |
 
 ### Which coding-rule files are read
 
@@ -56,7 +56,32 @@ CLAUDE.md
 
 The global `CODING.md` takes priority; project files are appended in the order above. Anything beyond the budget (3500 characters by default, adjustable to 400–8000 in Settings → Soul Memory → Rules) is truncated and marked as such.
 
+With the default `coding.mode: ondemand`, each turn injects only the main line of every rule, and project rule files are listed by name with a hint to run `coding_rules action=show` for the full text (about 1.3K characters instead of 2.6K). When there are no rules and nothing pending, the section is skipped entirely. Set `coding.mode: always` to get the full text every turn.
+
 ---
+
+### Read-only memory access from other tools (MCP)
+
+The plugin ships a stdio MCP server, `bin/mcp.js` (command name `dsh-soul-memory-mcp`), so tools such as Claude Code and Cursor can read the same memory store. It is **read-only**: it exposes only `soul_recall`, `soul_grep`, and `memory_brief`; all writes still go through DSH.
+
+```json
+{
+  "mcpServers": {
+    "dsh-soul-memory": {
+      "command": "node",
+      "args": [
+        "C:/path/to/dsh-soul-memory/bin/mcp.js",
+        "--db", "C:/Users/you/.dsh/dsh-soul/desktop/evolve.sqlite"
+      ]
+    }
+  }
+}
+```
+
+- Pass `--db` explicitly; otherwise the path is inferred from `DSH_HOME` and the profile, which a child process may not inherit.
+- The client's working directory is usually not your project, so pass `cwd` per call; empty results echo `scope` and `cwd` back as a hint.
+- A read-only connection never creates a store: a missing database or a newer schema fails with a clear message — open DSH once to create or upgrade it.
+- Only JSON-RPC goes to stdout; logs go to stderr, and SIGTERM/SIGINT closes the database before exiting.
 
 ## Four mechanisms added in this version
 
@@ -211,6 +236,7 @@ config:
     maintenance: true       # dedupe and edge decay every 20 turns
   coding:
     enabled: true
+    mode: ondemand          # always: full text every turn / ondemand: main lines only / off: no injection
     budget: 3500            # coding-convention injection budget (400–8000; overridable in settings)
   lessons:
     enabled: true

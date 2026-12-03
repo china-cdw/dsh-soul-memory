@@ -107,13 +107,65 @@ export function ingest(store, scope, session, { max = MAX_INGEST_PER_CALL, budge
 
 /** Rank a merged row: exact literal first, then term coverage, then BM25. */
 function rankSpan(row, query, terms) {
-  const text = String(row.text ?? '').toLowerCase()
-  const needle = query.toLowerCase()
+  // 与 terms() 用同一套归一化：全角、带音标的写法在 FTS 侧能命中，这里不归一化就会算成 0 个词。
+  const text = String(row.text ?? '').normalize('NFKC').toLowerCase()
+  const needle = query.normalize('NFKC').toLowerCase()
   const exact = needle.length >= 2 && text.includes(needle)
   let hits = 0
-  for (const term of terms) if (text.includes(String(term).toLowerCase())) hits += 1
+  for (const term of terms) if (text.includes(String(term).normalize('NFKC').toLowerCase())) hits += 1
   const bm25 = -(Number(row.score) || 0)
+  // 相关性：字面量命中，或沾到足够多的查询词。OR 模式下 FTS 会把只沾词根的行也带回来，
+  // 那些行排进前 3 只会挤掉真正的答案，所以由调用方按覆盖率再筛一次（阈值见 searchIndex）。
   return { exact, hits, score: (exact ? 100 : 0) + hits * 2 + bm25 }
+}
+
+/**
+ * Maximal Marginal Relevance over span text: 0.5 * 归一化相关度（按名次） - 0.5 * 与已选行的最大
+ * Jaccard 重叠。同一段日志里相邻的两行往往字面不同、内容一样，前 3 条会变成同一件事说三遍；
+ * 重排只改顺序，不改取数上限，字节预算仍然是硬闸门。
+ */
+function diversify(rows, { lambda = 0.5, textCap = 300, windows = 3 } = {}) {
+  if (rows.length <= 1) return rows
+  // termSet 返回词数组且内部只保留前 80 个词，而中文按 2-gram 切，80 个词只覆盖约 81 个字。
+  // 长日志直接切前 600 字仍然只读到开头，两条前缀相同、正文不同的行会被判成几乎一样，
+  // 真正的答案被挤到第 4 条。所以分头/中/尾三段各取一次再并集。
+  const windowTerms = (text) => {
+    const out = new Set()
+    if (!text) return out
+    const step = Math.max(textCap, Math.ceil(text.length / windows))
+    for (let at = 0; at < text.length && at < step * windows; at += step) {
+      for (const term of termSet(text.slice(at, at + textCap))) out.add(term)
+    }
+    return out
+  }
+  const terms = new Map(rows.map((entry) => [entry, windowTerms(String(entry.row.text ?? '').normalize('NFKC'))]))
+  // 相关性按重排前的位置给：ranked 已按分数降序，用 1 - i/(n-1) 换算。
+  // 直接用分数除以最大值会被 exact 的 +100 压平成 0.0x，-0.3*sim 一项就盖过它，
+  // MMR 于是专挑「跟谁都不像」的行，把不相关的顶到第 2、3 条。
+  const last = Math.max(1, rows.length - 1)
+  const relevance = new Map(rows.map((entry, i) => [entry, 1 - i / last]))
+  const left = rows.slice()
+  const picked = []
+  while (left.length) {
+    let bestAt = 0
+    let best = -Infinity
+    for (let i = 0; i < left.length; i += 1) {
+      const entry = left[i]
+      const own = terms.get(entry)
+      let sim = 0
+      for (const chosen of picked) {
+        const other = terms.get(chosen)
+        let shared = 0
+        for (const term of own) if (other.has(term)) shared += 1
+        const union = own.size + other.size - shared
+        if (union) sim = Math.max(sim, shared / union)
+      }
+      const score = lambda * relevance.get(entry) - (1 - lambda) * sim
+      if (score > best) { best = score; bestAt = i }
+    }
+    picked.push(left.splice(bestAt, 1)[0])
+  }
+  return picked
 }
 
 /**
@@ -171,10 +223,31 @@ export function searchIndex(store, scope, query, { limit = 3, maxBytes = 4000, m
     .map(row => ({ row, rank: rankSpan(row, rawQuery, terms) }))
     .sort((a, b) => b.rank.score - a.rank.score || b.rank.hits - a.rank.hits || Number(b.row.seq) - Number(a.row.seq))
 
+  // 相关性阈值：exact 直接过；其余要求沾到足够多的查询词。
+  // 「沾到一个词就算相关」在中文 bigram 下几乎恒真（一个 bigram 就是一个词），等于没筛。
+  const need = terms.length >= 3 ? Math.max(2, Math.ceil(terms.length * 0.5)) : 1
+  const relevant = ranked.filter((entry) => entry.rank.exact || entry.rank.hits >= need)
+  // 候选本来就凑不满几条时（库里少），弱命中比「没找到」有用；候选很多时宁可返回空，
+  // 让调用方明说没找到，也不拿噪音充数。
+  // 候选多但阈值把相关集筛空时，不能返回空：那等于「词都沾到、但都不够多」的真实命中被丢掉。
+  // 这时退回前 limit 条，至少让调用方有东西可判断；有相关集时仍只取相关集。
+  const pool = searched.literal ? ranked : (ranked.length <= limit || !relevant.length ? ranked.slice(0, limit) : relevant)
+  // 字面量查询要的就是「同一串出现在哪几处」，跳过重排，否则会藏掉重复位置。
+  const ordered = searched.literal ? pool : diversify(pool)
+  // 钉住 top1：MMR 偶尔会把「最相关的那条」判成和已选太像而挤出名额；
+  // 检索第一诉求是答案在场，其次才是不重复。
+  if (!searched.literal && ranked.length > 1 && ordered[0] !== ranked[0]) {
+    const at = ordered.indexOf(ranked[0])
+    if (at > 0) { ordered.splice(at, 1); ordered.unshift(ranked[0]) }
+  }
+  searched.candidates = ranked.length
+  searched.relevant = relevant.length
+  searched.filtered = ranked.length - pool.length
+
   const needles = rawQuery.toLowerCase().split(/\s+/).filter(token => token.length >= 2)
   const spans = []
   let bytes = 0
-  for (const { row, rank } of ranked) {
+  for (const { row, rank } of ordered) {
     if (spans.length >= limit || bytes >= maxBytes) break
     const raw = String(row.text ?? '')
     let text

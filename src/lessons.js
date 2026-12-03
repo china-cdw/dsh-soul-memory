@@ -125,11 +125,14 @@ export function mergeRows(rows) {
     if (!prev) {
       byFp.set(row.fp, {
         fp: row.fp, tool: row.tool ?? '', error: row.error ?? '', ok: row.ok ?? '', count: row.count ?? 1, at: row.at ?? 0,
-        level: row.level || '', enforce: row.enforce || '', prove: row.prove || '', routedAt: 0,
+        firstAt: row.at ?? 0, level: row.level || '', enforce: row.enforce || '', prove: row.prove || '', routedAt: 0,
       });
       continue;
     }
     prev.count += row.count ?? 1;
+    // 首次出现时间：注入顺序按它稳定排序。用「重复次数」排序会让同一个坑第 51 次出现时
+    // 整段注入文本重排、数字也变，正好命中「每轮都在变」的反面教材。
+    if ((row.at ?? 0) && (!prev.firstAt || row.at < prev.firstAt)) prev.firstAt = row.at;
     if ((row.at ?? 0) >= prev.at) {
       prev.at = row.at ?? prev.at;
       if (row.ok) prev.ok = row.ok;
@@ -143,36 +146,54 @@ export function mergeRows(rows) {
       prev.routedAt = row.at ?? prev.routedAt ?? 0;
     }
   }
-  return [...byFp.values()].sort((a, b) => b.count - a.count || b.at - a.at);
+  return [...byFp.values()].sort((a, b) =>
+    (b.level ? 1 : 0) - (a.level ? 1 : 0) || (a.firstAt - b.firstAt) || (a.fp < b.fp ? -1 : a.fp > b.fp ? 1 : 0));
 }
 
 /** 注入文本：只给"重复过 / 最近"的少量坑位，明确标为自动记录。 */
 export function buildLessonsText(rows, { budget = DEFAULT_BUDGET, limit = 6 } = {}) {
-  const merged = mergeRows(rows).slice(0, limit);
+  // 注入预算的一半曾经被「工具自己用错」的记录吃掉：run_code 的输出格式/超时不是项目知识，
+  // 还会把一段 JSON 原样塞进系统提示。这类噪音不进注入，但仍留在 lessons action=list 里可查。
+  // 重复 20 次以上却始终没加强制手段的，也说明它已经不值得每轮再提醒一次。
+  // run_code 的报错里混着模型写错 JS 的噪音（输出格式、超时、语法错），这些不是项目知识；
+  // 但同一工具也会报 Cannot find module / 路径不对这类真教训，整类删会一起埋掉。
+  // 只按错误指纹筛噪音；带 enforce 的保留（已经有人给它加了强制手段）。
+  const RUN_CODE_NOISE = /invalid-output|lossless JSON|is not a function|Unexpected token|SyntaxError|timed out|timeout/i
+  const merged = mergeRows(rows)
+    .filter((row) => !(row.tool === 'run_code' && !row.enforce && RUN_CODE_NOISE.test(row.error || '')))
+    .slice(0, limit);
   if (!merged.length) return '';
   const head = [
     '# 踩过的坑（dsh-soul-memory 自动记录）',
     '',
-    '同一次会话里，某条命令报错后同类调用恢复，就会记在这里。只是线索，不一定精确；确认可长期复用的，可以用 coding_rules action=propose 提议固化（用户批准后才生效）。',
-    '只有标了「已强制」的才有东西在帮你拦；重复出现却都没强制的，说明光记下来没用——按阶梯换一种更硬的强制手段（结构 > 类型 > 检查 > 测试 > 规则/文字），再用 lessons action=route 记下靠什么强制、有没有验证过它会响。',
+    '工具报错后同会话内恢复，就会记一条。标了「已强制」的才有东西在拦；没标的记下来也没用——按阶梯换更硬的手段（结构 > 类型 > 检查 > 测试 > 规则），再用 lessons action=route 记下靠什么强制。',
     '',
   ].join('\n');
   const lines = [];
   for (const row of merged) {
-    const when = row.at ? new Date(row.at).toISOString().slice(0, 10) : '';
+    // 不写日期：复发一次就变，会让这一段往后的所有注入前缀每轮失效，而日期本身没有信息量。
     const tail = [];
     if (row.enforce) {
       const level = LEVEL_LABEL[row.level] || row.level || '未分类';
       tail.push(`已强制(${level})：${row.enforce}${row.prove ? '（已验证会响）' : '（还没验证会响）'}`);
     } else if (row.count > 1) {
-      tail.push(`已重复 ${row.count} 次，还没有会响的检查`);
+      // 不再写次数：次数每变一次就改写整行，会让这段常驻文本每轮都不一样。
+      tail.push('重复出现过，还没有会响的检查');
     }
     if (row.ok) tail.push(`生效做法：${row.ok}`);
-    const line = `- [${row.tool}] ${sliceSafe(row.error, 100)}${tail.length ? ' → ' + tail.join('；') : ''}${when ? ` — ${when}` : ''}`;
+    const line = `- [${row.tool}] ${sliceSafe(row.error, 100)}${tail.length ? ' → ' + tail.join('；') : ''}`;
     lines.push(sliceSafe(line, 300));
   }
-  const text = head + lines.join('\n');
-  return text.length > budget ? sliceSafe(text, budget) + '\n…（已截断）' : text;
+  // 超预算时按整条截：切在行中间会留下半句，读的人分不清那是结论还是残句。
+  const out = [];
+  let size = head.length;
+  for (const line of lines) {
+    if (size + line.length + 1 > budget - 10) break;
+    out.push(line);
+    size += line.length + 1;
+  }
+  const text = head + out.join('\n');
+  return out.length < lines.length ? text + '\n…（已截断）' : text;
 }
 
 export async function listLessons() {

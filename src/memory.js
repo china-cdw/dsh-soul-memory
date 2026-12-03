@@ -327,13 +327,15 @@ export function promoteTurn(store, scope, events, { max = 2, now = Date.now(), s
  * weaker link you can actually use, so when the dynamics layer is present it orders and edge
  * strength breaks ties. Without it, behaviour is exactly as before.
  */
-export function recall(store, scope, query, { limit = 8, dynamicsView = null, spread = true } = {}) {
+export function recall(store, scope, query, { limit = 8, dynamicsView = null, spread = true, constraints = false } = {}) {
   const queryTerms = termSet(query)
   // Superseded nodes are searched too. "This was replaced by X" is an answer, and it is a
   // better answer than silence — a model told nothing will re-derive the stale fact.
   const hits = store.searchNodes(scope, queryTerms, limit, { includeSuperseded: true })
   const neighbours = store.neighbours(scope, hits.map(row => row.id))
-  for (const row of hits) store.activate(scope, { node: row.id, query: String(query ?? '') })
+  // 只读出口不能写：读一份记忆不该改变它的权重（而且只读连接会直接抛 SQLITE_READONLY）。
+  const writable = !store.readOnly
+  if (writable) for (const row of hits) store.activate(scope, { node: row.id, query: String(query ?? '') })
   // Fire together, wire together: what one retrieval pulls in becomes a candidate association
   // for the next one. The weight is small on purpose — a single co-occurrence is a hint.
   const pairs = []
@@ -344,7 +346,7 @@ export function recall(store, scope, query, { limit = 8, dynamicsView = null, sp
       if (pairs.length < 24) pairs.push({ src, dst })
     }
   }
-  for (const pair of pairs) store.link(scope, { ...pair, rel: 'coactivated', delta: 0.1 })
+  if (writable) for (const pair of pairs) store.link(scope, { ...pair, rel: 'coactivated', delta: 0.1 })
 
   // Multi-hop spread over the whole project graph. Lexical hits seed it; every node with a
   // reachable share of the mass competes for the result, so "the constraint two hops away"
@@ -392,8 +394,23 @@ export function recall(store, scope, query, { limit = 8, dynamicsView = null, sp
     neighbours: ordered.map(row => ({ ...view(row), strength: strengthOf(store, scope, row.id, hits),
       match: spreadRank.has(row.id) ? 'spread' : 'graph',
       ...(spreadRank.has(row.id) ? { reach: Number(spreadRank.get(row.id).toFixed(3)) } : {}) })),
-    links: pairs.length,
+    links: writable ? pairs.length : 0,
     spread: spreadRank.size,
+    // 保底槽位：约束不该靠词面重合才被想起。没命中查询也照样带出来，由调用方
+    // 标成「[约束]」；这里只取有效的（未被取代）少量行，不参与打分。
+    ...(constraints ? { constraints: standingConstraints(store, scope) } : {}),
+  }
+}
+
+/** 当前仍有效的约束，按写入时间新→旧，最多 3 条；读失败就当没有。 */
+export function standingConstraints(store, scope) {
+  try {
+    // sensitive 必须排除：约束最容易夹带个人信息，出口不能因为「它是约束」就绕过脱敏。
+    return store.db.prepare(
+      "SELECT id, claim, kind, created FROM node WHERE scope=? AND kind='constraint' AND state='active' AND valid_to IS NULL AND sensitive=0 ORDER BY created DESC LIMIT 3",
+    ).all(scope)
+  } catch {
+    return []
   }
 }
 

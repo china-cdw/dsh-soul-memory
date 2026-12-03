@@ -152,8 +152,50 @@ function statSyncSafe(path) {
  * 收集并裁剪规则文本。
  * @returns {{ text: string, files: Array<{label: string, path: string, chars: number}>, used: number, budget: number }}
  */
-export function collectRules(cwd, { budget = DEFAULT_BUDGET, globalText = null } = {}) {
+let assemblyCache = null; // { key, value }
+
+function fileStampOf(path) {
+  try { const st = statSync(path); return st.mtimeMs + ':' + st.size; } catch { return '-'; }
+}
+
+/** 组装缓存键：来源文件与待批文件的 mtime+size；任何一处改动都会重建。 */
+function assemblyStamp(cwd, cap, mode) {
+  const parts = [String(cap), mode, String(cwd ?? ''), fileStampOf(codingPath()), fileStampOf(pendingPath())];
+  if (cwd) {
+    try { for (const src of projectSources(cwd)) parts.push(src.path + '=' + fileStampOf(src.path)); } catch { parts.push('sources-error'); }
+  }
+  return parts.join('|');
+}
+
+/**
+ * 按需形态：只注规则主行（一条一行），「为什么 / 陷阱」留给 coding_rules action=show。
+ * 实测整篇约 2293 字；主行索引约 700 字，每轮省约 1.5KB。
+ */
+function onDemandText(chunks, headLines, cap) {
+  // 只在真的超预算（cap）时才截：主行索引本身约 1.3K，写死 900 会静默砍掉最后 3–4 条，
+  // 而砍掉的正好是最该遵守的那几条（说完成前必须实际跑过、报错先读真实错误、改动尽量小）。
+  const rules = [];
+  const files = [];
+  for (const chunk of chunks) {
+    const found = rulesOfLines(chunk.body.split('\n')).map((entry) => entry.rule);
+    if (found.length) rules.push(...found.map((rule) => `- ${rule}`));
+    else files.push(`- ${chunk.label}（${chunk.body.length} 字）：用 coding_rules action=show 看全文`);
+  }
+  const out = [...headLines];
+  if (rules.length) out.push('## 规则索引（只列主行）', '', ...rules, '');
+  if (files.length) out.push('## 项目规范文件', '', ...files, '');
+  out.push('要「为什么 / 陷阱」两层解释和完整原文，用 coding_rules action=show 取。');
+  const text = out.join('\n');
+  const truncated = text.length > cap;
+  return { text: truncated ? sliceSafe(text, cap) + '\n…（已按按需预算截断）' : text, truncated };
+}
+
+export function collectRules(cwd, { budget = DEFAULT_BUDGET, globalText = null, mode = 'always' } = {}) {
   const cap = effectiveBudget(budget);
+  if (mode === 'off') return { text: '', files: [], used: 0, budget: cap, truncated: false, mode };
+  const cacheable = globalText === null;
+  const key = cacheable ? assemblyStamp(cwd, cap, mode) : null;
+  if (key && assemblyCache && assemblyCache.key === key) return { ...assemblyCache.value };
   const chunks = [];
   const global = globalText ?? readCapped(codingPath());
   if (global) chunks.push({ label: '全局编码规范（CODING.md）', path: codingPath(), body: global });
@@ -164,6 +206,8 @@ export function collectRules(cwd, { budget = DEFAULT_BUDGET, globalText = null }
     }
   }
 
+  // 是否有待批规则要在进 ondemand 分支之前就知道：空守卫靠它决定注不注入。
+  const pendingCount = countPending();
   const lines = [];
   const files = [];
   const headLines = [
@@ -174,7 +218,6 @@ export function collectRules(cwd, { budget = DEFAULT_BUDGET, globalText = null }
     GATE,
     '',
   ];
-  const pendingCount = countPending();
   if (pendingCount) headLines.push(`- 待批规则 ${pendingCount} 条：用 coding_rules action=pending 查看，approve 后才会注入。`);
   if (cap < 800) {
     headLines.push('（预算提示：编码规范注入预算只有 ' + cap + ' 字，规则会被大幅截断；可在「灵魂记忆 → 规则」里调大上限。）', '');
@@ -206,9 +249,15 @@ export function collectRules(cwd, { budget = DEFAULT_BUDGET, globalText = null }
 
   // 一条正式规则都没有时通常不注入以省 token；但有待批规则时必须注入头部，
   // 否则用户永远看不到「有待批规则」这条提示。
-  if (!lines.length && !pendingCount) return { text: '', files, used: 0, budget: cap, truncated: false };
+  const remember = (value) => { if (key) assemblyCache = { key, value }; return value; };
+  // 一条规则都没有、也没有待批时，两种形态都不注入：否则 ondemand 仍会吐约 300 字空头部。
+  if (!chunks.length && !pendingCount) return remember({ text: '', files, used: 0, budget: cap, truncated: false, mode });
+  if (mode === 'ondemand') {
+    const onDemand = onDemandText(chunks, headLines, cap);
+    return remember({ text: onDemand.text, files, used: onDemand.text.length, budget: cap, truncated: onDemand.truncated, mode });
+  }
   const text = head + (lines.length ? lines.join('\n\n') : '');
-  return { text, files, used: text.length, budget: cap, truncated };
+  return remember({ text, files, used: text.length, budget: cap, truncated, mode });
 }
 
 // ---------- 写全局层 ----------
@@ -674,6 +723,8 @@ export async function rejectRules(ids) {
 export function registerCodingRules(ctx, options = {}) {
   if (options.enabled === false) return null;
   const budget = Number.isFinite(options.budget) ? Math.max(400, Math.min(8000, options.budget)) : DEFAULT_BUDGET;
+  // always=整篇注入；ondemand=只注主行索引；off=不注入（coding_rules 工具仍然可用）。
+  const mode = ['always', 'ondemand', 'off'].includes(options.mode) ? options.mode : 'always';
 
   const section = ctx.systemPrompt.section({
     name: 'dsh-soul-memory:coding',
@@ -686,7 +737,7 @@ export function registerCodingRules(ctx, options = {}) {
         // 只在像代码目录的会话里注入。纯聊天（生活、行业咨询）看到一屏
         // 编码约定是噪音，还会挤掉用户画像这类真正该常驻的内容。
         if (options.autoScope !== false && !isCodeDir(cwd)) return '';
-        return collectRules(cwd, { budget }).text;
+        return collectRules(cwd, { budget, mode }).text;
       } catch {
         return '';
       }
