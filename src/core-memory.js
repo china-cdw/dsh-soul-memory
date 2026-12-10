@@ -16,12 +16,12 @@ import { readFile, mkdir, readdir, rm, stat, writeFile, utimes } from 'node:fs/p
 import { readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { atomicWrite, createQueue, latestSnapshot, memoryPath, safeJson, sliceSafe, snapshotMemory, withFileLock } from './memory/util.js';
+import { atomicWrite, createQueue, errText, latestSnapshot, memoryPath, safeJson, sliceSafe, snapshotMemory, withFileLock } from './memory/util.js';
 import { checkGuard, isSensitive } from './memory/guard.js';
 import { stripPrivate } from './memory/private.js';
 import { detectPii } from './memory/pii.js';
 import { projectName, projectScope, redact } from './util.js';
-import { guard, requireToken } from './memory/web-guard.js';
+import { guard, requireToken, sendJson } from './memory/web-guard.js';
 import { exportBundle, importBundle, listBackups, readBundle } from './backup.js';
 import { readTurns } from './turnlog.js';
 import { BAND_LABELS, scoreText } from './weighting.js';
@@ -562,8 +562,6 @@ async function reconcileIndexLocked() {
 
 // 写串行化：同进程多 agent 并发写也按序落盘
 const enqueue = createQueue();
-
-function errText(e) { return '操作失败：' + (e && e.message ? e.message : String(e)); }
 
 /** 失败结果统一带机器可读后缀，便于调用方按 code 分支而不是匹配中文。 */
 function failMessage(code, message) { return message + '\n[err:' + code + ']'; }
@@ -2573,40 +2571,30 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
       kind: 'exact',
       path: '/dsh-soul-memory/persona',
       async handler(req, res) {
-        const sendJson = (code, payload) => {
-          try {
-            const body = JSON.stringify(payload);
-            res.statusCode = code;
-            res.setHeader('content-type', 'application/json; charset=utf-8');
-            // 风格设置属于个人数据，禁止任何缓存。
-            res.setHeader('cache-control', 'no-store');
-            res.end(body);
-          } catch { /* 响应已发出时忽略 */ }
-        };
         try {
-          // 与设置页共用同一份守卫（src/memory/web-guard.js）：方法 → 回环 Host → 同源 Origin →
-          // 自定义头 →（POST）JSON。以前这里是自己抄的一份，抄漏了写令牌，就成了唯一缺口。
+          // 与设置页共用同一份守卫和 JSON 响应（src/memory/web-guard.js）：方法 → 回环 Host →
+          // 同源 Origin → 自定义头 →（POST）JSON。以前这里是自己抄的一份，抄漏了写令牌，就成了唯一缺口。
           if (!guard(req, res, req.method === 'POST')) return;
           // 写操作要令牌：PERSONA.md 会注入每一个会话，不能只靠「本机」当前提。
           if (req.method === 'POST' && !requireToken(req, res)) return;
           if (req.method === 'POST') {
             const bodyRes = await readBody(req);
-            if (bodyRes.tooLarge) { sendJson(413, { error: '请求体过大（上限 16KB）' }); return; }
+            if (bodyRes.tooLarge) { sendJson(res, 413, { error: '请求体过大（上限 16KB）' }); return; }
             const patch = safeJson(bodyRes.body || '{}', null);
             if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-              sendJson(400, { error: '请求体必须是 JSON 对象' });
+              sendJson(res, 400, { error: '请求体必须是 JSON 对象' });
               return;
             }
             // 只接受已知字段且类型正确：拼错的字段名（presett）静默 200 会让调用方以为生效了。
             const ALLOWED_FIELDS = new Set(['preset', 'custom', 'enabled']);
             for (const [key, value] of Object.entries(patch)) {
-              if (!ALLOWED_FIELDS.has(key)) { sendJson(400, { error: '不支持的字段：' + key }); return; }
-              if (key === 'custom' && typeof value !== 'string') { sendJson(400, { error: 'custom 必须是字符串' }); return; }
-              if (key === 'preset' && typeof value !== 'string') { sendJson(400, { error: 'preset 必须是字符串' }); return; }
-              if (key === 'enabled' && typeof value !== 'boolean') { sendJson(400, { error: 'enabled 必须是布尔值' }); return; }
+              if (!ALLOWED_FIELDS.has(key)) { sendJson(res, 400, { error: '不支持的字段：' + key }); return; }
+              if (key === 'custom' && typeof value !== 'string') { sendJson(res, 400, { error: 'custom 必须是字符串' }); return; }
+              if (key === 'preset' && typeof value !== 'string') { sendJson(res, 400, { error: 'preset 必须是字符串' }); return; }
+              if (key === 'enabled' && typeof value !== 'boolean') { sendJson(res, 400, { error: 'enabled 必须是布尔值' }); return; }
             }
             if (typeof patch.preset === 'string' && !patch.preset.trim()) {
-              sendJson(400, { error: 'preset 不能为空' });
+              sendJson(res, 400, { error: 'preset 不能为空' });
               return;
             }
             if (Object.keys(patch).length === 0) {
@@ -2622,15 +2610,15 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
               await atomicWrite(personaPath(), renderPersonaFile(check.value));
               return { ok: true, persona: readPersona() };
             }));
-            if (!result.ok) { sendJson(400, { error: result.error }); return; }
-            sendJson(200, { persona: result.persona, presets: listPresets(), maxCustom: MAX_CUSTOM_TEXT });
+            if (!result.ok) { sendJson(res, 400, { error: result.error }); return; }
+            sendJson(res, 200, { persona: result.persona, presets: listPresets(), maxCustom: MAX_CUSTOM_TEXT });
             return;
           }
-          sendJson(200, { persona: readPersona(), presets: listPresets(), maxCustom: MAX_CUSTOM_TEXT });
+          sendJson(res, 200, { persona: readPersona(), presets: listPresets(), maxCustom: MAX_CUSTOM_TEXT });
         } catch (error) {
           // 校验失败是 400；写盘失败/内部异常必须 500，否则设置页会把"服务器写不进去"显示成"参数不对"。
           console.error('dsh-soul-memory: 风格接口内部错误', error);
-          sendJson(500, { error: '服务器内部错误：' + ((error && error.message) ? error.message : String(error)) });
+          sendJson(res, 500, { error: '服务器内部错误：' + ((error && error.message) ? error.message : String(error)) });
         }
       },
     }), 'dsh-soul-memory: persona settings route');
