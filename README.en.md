@@ -70,8 +70,8 @@ The plugin ships a stdio MCP server, `bin/mcp.js` (command name `dsh-soul-memory
     "dsh-soul-memory": {
       "command": "node",
       "args": [
-        "C:/path/to/dsh-soul-memory/bin/mcp.js",
-        "--db", "C:/Users/you/.dsh/dsh-soul/desktop/evolve.sqlite"
+        "<plugin-dir>/bin/mcp.js",
+        "--db", "<DSH_HOME>/dsh-soul/desktop/evolve.sqlite"
       ]
     }
   }
