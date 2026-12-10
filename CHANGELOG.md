@@ -1,5 +1,14 @@
 # 变更日志
 
+## 0.4.36
+
+- **修并发读跳过加锁的真 bug**：`indexLockDepth` 原本是模块级全局计数器，A 请求持索引锁后一旦 `await` 让出事件循环，B 请求在锁外调用 `loadIndex()` 会看到 `depth>0`，误判「我已在锁内」而跳过加锁、直接裸扫 notes/ 目录——正是「读-改-写必须同锁」注释想防的事。改成 `AsyncLocalStorage` 的异步上下文标记（`src/memory/index-lock-context.js`）：谁持锁只影响自己这条调用链，并发请求看到的是未持锁、会老实抢锁。新增 6 项隔离测试，含「A 持锁让出时 B 看到未持锁」核心回归，反向验证旧全局写法会变红。
+- **抽取 JSONL 账本公共底座**：三份账本（问题 / 清单 / 敏感复核）逐字复制的 `cleanLine` / `ensureDir` / `readEvents` 收敛到 `src/memory/jsonl.js`。max 由调用方显式传（三处上限本就不同），`isValid` 留在 try 块内（带抛错 getter 的坏对象仍跳过、不拖垮整本账），`redact` 取自上游镜像 `../util.js`。新增 6 项底座测试，反向验证 `isValid` 挪出 try 会变红。
+- **路由出错收尾统一**：12 条 UI 路由handler 里重复的 `try/catch（log+500）` 收成 `withRouteError(res, label, async fn)`，12 个日志标签收成 `ROUTE_LABELS` 常量表防漏。helper 是 async 且 `await fn()`——同步 try/catch 包 async 函数抓不到异步异常，等于把 12 个正确 catch 全拆掉；新增用例直接喂异步抛错验证兜底，反向验证同步写法会变红。校验顺序（guard → token → method）一字未改，补测锁住「无令牌 GET 过 guard 后仍得 403 而非 405」。
+- **话术去重（带护栏）**：12 处工具描述里完全等于「不调用模型、不花钱。」的后缀改用 `NO_COST` 常量，拼接后模型看到的字符串逐字一致。三处刻意不碰：memory_list / memory_delete 只写「不花钱。」；memory_dreaming 明确告诉模型 run 会花钱（改了会变成谎言）。
+- **两处低风险清理**：`memoriesOf` 每条笔记三次 `text.split('\n')` 改成切一次复用（200 条省约 400 次数组分配）；挂错位置的 `registerSoulUiRoutes` JSDoc 挪回函数前。
+- 测试：27 组 395 项全绿（新增索引锁隔离 6 项、JSONL 底座 6 项、UI 异步异常与 403 语义 2 项）；preflight 通过；全部改动文件语法检查通过。本轮为优化重构，无行为变更（并发 bug 修复除外）。
+
 ## 0.4.35
 
 - 新增只读出口 `bin/mcp.js`（命令 `dsh-soul-memory-mcp`）：给 Claude Code、Cursor 这类别的工具一个 stdio MCP 服务，只读同一份记忆库，提供 `soul_recall`、`soul_grep`、`memory_brief` 三个工具；没有写接口，不会和 DSH 抢写。只读连接只用 SQLite 的 `readOnly`，再叠一层 `PRAGMA query_only=ON`；WAL 的 `-shm` 缺失时直接报「先在 DSH 里打开一次」，不回退到读写连接（那会建 `-shm`、必要时 checkpoint，文件层面就不再只读）。版本不一致或库还不存在时直接报清楚，不建空库。stdout 只走 JSON-RPC，日志一律改到 stderr，收到 SIGTERM/SIGINT 或未捕获异常都会关库再退出。

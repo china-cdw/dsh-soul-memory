@@ -3,12 +3,12 @@
 // 为什么单独一层而不是写进 notes/：问题一旦进入归档，就会被当成已成立的事实参与注入，
 // 反过来又不能不记，否则换会话就丢。账本按 scope 隔离、按事件追加，读取时折叠成当前状态；
 // 它不参与系统提示注入，只在 memory_question / memory_brief 里显式出现。
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { appendFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { memoryPath, withFileLock } from './memory/util.js'
 import { stripPrivate } from './memory/private.js'
 import { redact } from './util.js'
+import { cleanLine as cleanLineRaw, ensureLedgerDir, readEvents as readEventsRaw } from './memory/jsonl.js'
 
 export const QUESTION_STATES = ['open', 'closed', 'abandoned']
 const STATE_LABELS = { open: '未闭合', closed: '已闭合', abandoned: '已放弃' }
@@ -19,10 +19,10 @@ export function questionsPath() {
   return memoryPath('QUESTIONS.jsonl')
 }
 
+// 保留本地默认值与包装：调用点不动，行为逐字不变；公共底座负责实际清洗。
 function cleanLine(value, max = MAX_TEXT) {
   // 私密段与凭据不落账本；换行折叠成空格，保证一行事件可读。
-  const stripped = stripPrivate(String(value ?? '')).text
-  return redact(stripped).replace(/\s+/g, ' ').trim().slice(0, max)
+  return cleanLineRaw(value, max)
 }
 
 function cleanBlock(value, max = MAX_CONCLUSION) {
@@ -34,29 +34,11 @@ function newId() {
   return 'q-' + Date.now().toString(36) + '-' + randomUUID().slice(0, 6)
 }
 
-// 账本可能早于 core-memory 的 bootstrap 被调用；目录不存在时先建，再拿锁。
-async function ensureDir() {
-  await mkdir(dirname(questionsPath()), { recursive: true })
-}
+const ensureDir = () => ensureLedgerDir(questionsPath())
 
-async function readEvents(file = questionsPath()) {
-  let text
-  try {
-    text = await readFile(file, 'utf8')
-  } catch (e) {
-    if (e && e.code === 'ENOENT') return []
-    throw e
-  }
-  const events = []
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue
-    try {
-      const event = JSON.parse(line)
-      if (event && typeof event.id === 'string' && typeof event.event === 'string') events.push(event)
-    } catch { /* 单行损坏不拖垮整本账 */ }
-  }
-  return events
-}
+// 事件校验回调在公共底座的 try 块内执行（保持"坏行跳过"语义）。
+const readEvents = (file = questionsPath()) => readEventsRaw(file,
+  (event) => event && typeof event.id === 'string' && typeof event.event === 'string')
 
 /** 把事件流折叠成当前状态；同一 id 后到的事件覆盖前一个状态。 */
 export function foldQuestions(events) {

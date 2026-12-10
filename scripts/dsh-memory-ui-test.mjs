@@ -14,7 +14,7 @@ import {
   DISPLAY_MODES, UI_DEFAULTS, MAX_NICKNAME,
   normalizeUiSettings, validateUiPatch, readUiSettings, writeUiSettings, uiSettingsPath,
 } from '../src/ui-settings.js';
-import { registerSoulUiRoutes } from '../src/ui-routes.js';
+import { registerSoulUiRoutes, withRouteError } from '../src/ui-routes.js';
 import { conflictCandidates } from '../src/review-queue.js';
 import { loadWriteToken } from '../src/memory/web-guard.js';
 
@@ -375,6 +375,32 @@ try {
   await s.test('GET 只读接口拒绝 POST', async () => {
     const { res } = await hit(stateRoute, fakeReq({ method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
     assert.equal(res.statusCode, 405);
+  });
+
+  await s.test('出错收尾能抓住 await 之后的异步异常（不是只抓同步 throw）', async () => {
+    // 回归点：同步 try/catch 包 async 函数时，await 后的 throw 变成 rejected promise 会逃逸，
+    // 页面拿不到 500。这里直接喂一个异步失败的业务函数，确认收尾真的兜住。
+    const res = fakeRes();
+    await withRouteError(res, '测试标签', async () => {
+      await Promise.resolve();
+      throw new Error('模拟 await 之后失败');
+    });
+    assert.equal(res.statusCode, 500, '异步异常没有转成 500');
+    assert.equal(JSON.parse(res.body).error, '服务器内部错误，详情见宿主日志');
+  });
+
+  await s.test('token 检查在方法检查前：过了 guard 的无令牌 GET 得到 403 而非 405', async () => {
+    // 既有安全语义：ui 是 guard → requireToken → method，未授权请求不该从 405 推断出"这里只收 POST"。
+    // 必须带 content-type 让请求先过 guard（否则 guard 阶段就返回 415，测不到 token 顺序）。
+    const saved = writeToken;
+    writeToken = '';
+    try {
+      const ui = routes.find((r) => r.path.endsWith('/ui'));
+      const { res } = await hit(ui, fakeReq({ method: 'GET', headers: { 'content-type': 'application/json' } }));
+      assert.equal(res.statusCode, 403, '无令牌 GET 应为 403（不泄露方法信息）');
+    } finally {
+      writeToken = saved;
+    }
   });
 
   await s.test('client.js 语法可解析', () => {

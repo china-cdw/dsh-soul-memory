@@ -45,6 +45,34 @@ const PREFIX = '/dsh-soul-memory/';
 const BODY_LIMIT = 64 * 1024; // 待批批量操作与规则预览；与 persona 的 16KB 不同是有意的（批量批准）。
 const MAX_PENDING_IDS = 40; // 待批上限 20，留一倍余量，防止构造超长 ids。
 
+// 12 条路由各自的日志标签：唯一一条路由级的排查线索。收成一张表，抽取收尾时逐条搬，漏一条就少一处定位。
+const ROUTE_LABELS = {
+  state: '状态接口内部错误',
+  ui: '界面设置写入失败',
+  pending: '待批操作失败',
+  tier: '分级操作失败',
+  rules: '删除规则失败',
+  dreaming: '闲时整理开关失败',
+  backup: '备份操作失败',
+  notes: '笔记操作失败',
+  memories: '读取记忆内容失败',
+  review: '复核接口失败',
+  aliases: '别名表操作失败',
+  session: '会话记忆开关失败',
+};
+
+// 统一的出错收尾：把 try/catch 的重复样板收一处，包住 handler 最外层（含 guard/token）。
+// 必须是 async 且 await fn()：async 函数里的 throw 会变成 rejected promise，
+// 同步 try/catch 一个都抓不到——那样等于把 12 个正确的 catch 全拆掉。
+export async function withRouteError(res, label, fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    console.error('dsh-soul-memory: ' + label, error);
+    sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
+  }
+}
+
 
 /** 读 JSON 请求体；超限返回 tooLarge，坏 JSON 返回 null。 */
 function readJsonBody(req) {
@@ -231,11 +259,6 @@ function healthOf(store, tiers, usage, pendingCount) {
 }
 
 /**
- * 注册设置页接口。
- * @param {object} ctx Cordis 上下文（已确认 webServer 可用）
- * @param {{ store?: object }} deps
- */
-/**
  * 记忆内容只读快照：归档笔记（标题 + 字数）、踩坑条数、最近几天的回合日志。
  * 页面只负责「让人看见记住了什么」；写入和删除仍走模型工具，避免第二个写源。
  */
@@ -245,14 +268,16 @@ async function memoriesOf() {
     for (const name of readdirSync(memoryPath('notes'))) {
       if (!name.endsWith('.md')) continue;
       const text = readFileSync(join(memoryPath('notes'), name), 'utf8');
+      // 行数组只切一次，下面三处 find 复用（原来每条笔记切三次，200 条就是 600 次数组分配）。
+      const lines = text.split('\n');
       // 笔记头是 front matter，标题在 title: 行；没有才退回一级标题或文件名。
-      const titleLine = text.split('\n').find((line) => /^title:\s*\S/.test(line)) || '';
-      const heading = text.split('\n').find((line) => line.startsWith('# ')) || '';
+      const titleLine = lines.find((line) => /^title:\s*\S/.test(line)) || '';
+      const heading = lines.find((line) => line.startsWith('# ')) || '';
       const fallback = name.replace(/\.md$/, '');
       const body = text.replace(/^---[\s\S]*?---\r?\n?/, '');
       const weight = scoreText(String(titleLine || heading || fallback) + ' ' + body);
       // 老笔记没有 topic 行：按同一套词表现算，但不回写文件（这里是只读快照）。
-      const topicLine = text.split('\n').find((line) => /^topic:\s*\S/.test(line)) || '';
+      const topicLine = lines.find((line) => /^topic:\s*\S/.test(line)) || '';
       const declared = topicLine ? topicLine.replace(/^topic:\s*/, '').trim() : '';
       const topic = declared ? normalizeTopic(declared) : topicOf(String(titleLine || heading || fallback) + ' ' + body).topic;
       // front matter 一次解析：记忆流要按日期分组，也要标出敏感/已被取代/墓碑。
@@ -309,6 +334,11 @@ async function memoriesOf() {
   };
 }
 
+/**
+ * 注册设置页接口。
+ * @param {object} ctx Cordis 上下文（已确认 webServer 可用）
+ * @param {{ store?: object }} deps
+ */
 export function registerSoulUiRoutes(ctx, deps = {}) {
   const store = deps.store || null;
   const budget = deps.budget ?? null;
@@ -362,17 +392,14 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'state',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.state, async () => {
         if (!guard(req, res, false)) return;
         if (req.method !== 'GET') {
           sendJson(res, 405, { error: '该接口只支持 GET' });
           return;
         }
         sendJson(res, 200, await state());
-      } catch (error) {
-        console.error('dsh-soul-memory: 状态接口内部错误', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -381,7 +408,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'ui',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.ui, async () => {
         if (!guard(req, res, true)) return;
         if (!requireToken(req, res)) return;
         if (req.method !== 'POST') {
@@ -401,10 +428,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
         }
         const ui = await writeUiSettings(check.patch);
         sendJson(res, 200, { ui });
-      } catch (error) {
-        console.error('dsh-soul-memory: 界面设置写入失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -413,7 +437,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'pending',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.pending, async () => {
         if (!guard(req, res, true)) return;
         if (!requireToken(req, res)) return;
         if (req.method !== 'POST') {
@@ -445,10 +469,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
         // 一条都没成功才报错；部分成功要把 applied/failed 原样交给前端，别让用户以为全成了。
         if (!result.ok) return sendJson(res, 400, { error: result.error, result });
         sendJson(res, 200, { ok: true, action, result });
-      } catch (error) {
-        console.error('dsh-soul-memory: 待批操作失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -457,7 +478,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'tier',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.tier, async () => {
         if (!guard(req, res, true)) return;
         if (!requireToken(req, res)) return;
         if (req.method !== 'POST') {
@@ -498,10 +519,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
           return sendJson(res, 200, { ok: true, action, restored, ids: wanted.filter((id) => typeof id === 'string') });
         }
         sendJson(res, 400, { error: 'action 只能是 preview / collect / restore' });
-      } catch (error) {
-        console.error('dsh-soul-memory: 分级操作失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -510,7 +528,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'rules',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.rules, async () => {
         if (!guard(req, res, true)) return;
         if (!requireToken(req, res)) return;
         if (req.method !== 'POST') {
@@ -553,10 +571,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
           return sendJson(res, 200, { ok: true, rule: result.rule, similar: result.similar, usage: rulesUsageOf(budget) });
         }
         sendJson(res, 400, { error: 'action 只能是 forget / edit / add / dupes' });
-      } catch (error) {
-        console.error('dsh-soul-memory: 删除规则失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -565,7 +580,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'dreaming',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.dreaming, async () => {
         if (!guard(req, res, true)) return;
         if (!requireToken(req, res)) return;
         if (req.method !== 'POST') {
@@ -596,10 +611,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
           return sendJson(res, 409, { error: '正在整理中，稍后再试' });
         }
         sendJson(res, 200, { ok: true, dreaming: { enabled: !!next.enabled } });
-      } catch (error) {
-        console.error('dsh-soul-memory: 闲时整理开关失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -608,7 +620,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'backup',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.backup, async () => {
         if (!guard(req, res, req.method === 'POST')) return;
         if (req.method === 'GET') {
           return sendJson(res, 200, { ok: true, backups: await listBackups({ limit: 20 }) });
@@ -645,10 +657,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
           return sendJson(res, 200, { ok: true, action, apply: apply === true, result });
         }
         return sendJson(res, 400, { error: 'action 只能是 export / import' });
-      } catch (error) {
-        console.error('dsh-soul-memory: 备份操作失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -657,7 +666,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'notes',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.notes, async () => {
         if (!guard(req, res, true)) return;
         if (!requireToken(req, res)) return;
         if (req.method !== 'POST') return sendJson(res, 405, { error: '该接口只支持 POST' });
@@ -711,10 +720,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
           return sendJson(res, 200, { ok: true, id, deleted: true });
         }
         return sendJson(res, 400, { error: 'action 只能是 read / save / delete' });
-      } catch (error) {
-        console.error('dsh-soul-memory: 笔记操作失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -723,17 +729,14 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'memories',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.memories, async () => {
         if (!guard(req, res, false)) return;
         if (req.method !== 'GET') {
           sendJson(res, 405, { error: '该接口只支持 GET' });
           return;
         }
         sendJson(res, 200, await memoriesOf());
-      } catch (error) {
-        console.error('dsh-soul-memory: 读取记忆内容失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -742,7 +745,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'review',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.review, async () => {
         if (!guard(req, res, req.method === 'POST')) return;
         if (req.method === 'GET') {
           return sendJson(res, 200, await reviewSnapshot(store));
@@ -772,10 +775,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
         } catch { /* 审计失败不影响确认 */ }
         const next = await reviewSnapshot(store);
         return sendJson(res, 200, { ok: true, confirmed: 1, remaining: next.sensitive.length });
-      } catch (error) {
-        console.error('dsh-soul-memory: 复核接口失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -784,7 +784,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'aliases',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.aliases, async () => {
         if (!guard(req, res, req.method === 'POST')) return;
         if (req.method === 'GET') {
           return sendJson(res, 200, { groups: await readAliases() });
@@ -811,10 +811,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
           return sendJson(res, 200, { groups: await removeAlias(canonical) });
         }
         return sendJson(res, 400, { error: 'action 只能是 add / remove' });
-      } catch (error) {
-        console.error('dsh-soul-memory: 别名表操作失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 
@@ -823,7 +820,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
     kind: 'exact',
     path: PREFIX + 'session',
     async handler(req, res) {
-      try {
+      return withRouteError(res, ROUTE_LABELS.session, async () => {
         if (!guard(req, res, req.method === 'POST')) return;
         if (req.method === 'GET') {
           const sid = new URL(req.url ?? '/', 'http://dsh.internal').searchParams.get('session') || '';
@@ -851,10 +848,7 @@ export function registerSoulUiRoutes(ctx, deps = {}) {
         }
         await setMode(sid, mode);
         sendJson(res, 200, { session: sid, mode, label: MODE_LABELS[mode] });
-      } catch (error) {
-        console.error('dsh-soul-memory: 会话记忆开关失败', error);
-        sendJson(res, 500, { error: '服务器内部错误，详情见宿主日志' });
-      }
+      });
     },
   }));
 

@@ -3,11 +3,9 @@
 // 它只回答「这次交付的硬性规格核到哪一步」，不是自动合规判定器；
 // 清单模板由用户维护（<DSH home>/memory/CHECKLISTS.template.json），代码里只留一份兜底。
 // 与问题账本一样，清单不参与系统提示注入，只在 memory_checklist / memory_brief 里显式出现。
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { appendFile, readFile } from 'node:fs/promises'
 import { memoryPath, withFileLock } from './memory/util.js'
-import { stripPrivate } from './memory/private.js'
-import { redact } from './util.js'
+import { cleanLine as cleanLineRaw, ensureLedgerDir, readEvents as readEventsRaw } from './memory/jsonl.js'
 
 export const DEFAULT_CHECKLIST = [
   '响应文件连续页码，不缺页',
@@ -29,32 +27,14 @@ export function checklistTemplatePath() {
 }
 
 function cleanLine(value, max = MAX_TEXT) {
-  const stripped = stripPrivate(String(value ?? '')).text
-  return redact(stripped).replace(/\s+/g, ' ').trim().slice(0, max)
+  return cleanLineRaw(value, max)
 }
 
-async function ensureDir() {
-  await mkdir(dirname(checklistsPath()), { recursive: true })
-}
+const ensureDir = () => ensureLedgerDir(checklistsPath())
 
-async function readEvents(file = checklistsPath()) {
-  let text
-  try {
-    text = await readFile(file, 'utf8')
-  } catch (e) {
-    if (e && e.code === 'ENOENT') return []
-    throw e
-  }
-  const events = []
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue
-    try {
-      const event = JSON.parse(line)
-      if (event && typeof event.event === 'string' && typeof event.scope === 'string') events.push(event)
-    } catch { /* 单行损坏不拖垮整本清单 */ }
-  }
-  return events
-}
+// 事件校验回调在公共底座的 try 块内执行（保持"坏行跳过"语义）。
+const readEvents = (file = checklistsPath()) => readEventsRaw(file,
+  (event) => event && typeof event.event === 'string' && typeof event.scope === 'string')
 
 /** 模板可以是字符串数组，也可以是 { items: [...] }；每项可以是字符串或 { text }。 */
 function normalizeTemplate(raw) {

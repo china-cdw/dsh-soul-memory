@@ -17,6 +17,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { atomicWrite, createQueue, errText, latestSnapshot, memoryPath, safeJson, sliceSafe, snapshotMemory, withFileLock } from './memory/util.js';
+import { isInIndexLock, runInIndexLock } from './memory/index-lock-context.js';
 import { checkGuard, isSensitive } from './memory/guard.js';
 import { stripPrivate } from './memory/private.js';
 import { detectPii } from './memory/pii.js';
@@ -54,6 +55,10 @@ import { withNotes } from './tool-notes.js';
 import { collectionCandidates, tierCounts, tierOf, tierSummary, TIERS, TIER_LABELS } from './tiering.js';
 
 // 当前会话的事件序号提供者：index.js 启动时注入（读 MemoryBuffer 的最新 seq）。
+// 工具描述里"不调用模型、不花钱"的统一话术。只用于真正不花钱的工具：
+// 注意 memory_dreaming（run 会调模型、会花钱）绝不要用这个常量，见下方 2457 附近的 notes。
+const NO_COST = '不调用模型、不花钱。';
+
 // 抽出来是为了让 writeNote 不依赖 index.js，测试也能直接喂一个假的。
 let sessionSeqOf = () => null;
 export function setSessionSeqProvider(fn) {
@@ -317,7 +322,6 @@ function readFileLoose(path) {
 const INDEX_LOCK_STALE_MS = 30000;
 // 等待必须大于过期阈值：锁持有者只是慢（大库查重），不是死了。
 const INDEX_LOCK_WAIT_MS = 35000;
-let indexLockDepth = 0;
 
 async function withIndexLock(job) {
   const lock = indexPath() + '.lock';
@@ -367,10 +371,10 @@ async function withIndexLock(job) {
   }, Math.max(200, Math.floor(beatStale / 4)));
   beat.unref?.();
   try {
-    indexLockDepth += 1;
-    return await job();
+    // 用异步上下文标记"本条链持锁"，替代模块级全局计数器：
+    // A 持锁期间让出事件循环时，B 锁外调用不会误判自己在锁内而跳过加锁裸奔。
+    return await runInIndexLock(job);
   } finally {
-    indexLockDepth -= 1;
     clearInterval(beat);
     try {
       const held = await readFile(lock, 'utf8');
@@ -402,7 +406,7 @@ async function withLockedIndex(job) {
 async function rebuildIndex({ persist = true } = {}) {
   // 读目录与写索引必须同锁：否则扫描窗口内并发新增的条目不进索引，
   // 已删除的条目会被这份旧结果写回。锁内重建不再二次加锁。
-  if (indexLockDepth > 0) return rebuildIndexLocked({ persist: false });
+  if (isInIndexLock()) return rebuildIndexLocked({ persist: false });
   return withIndexLock(() => rebuildIndexLocked({ persist }));
 }
 
@@ -452,7 +456,7 @@ async function loadIndex() {
     }
   }
   // 锁内重建不能再写索引：persistIndex 会再次抢同一把锁，白等一个 WAIT。
-  return rebuildIndex({ persist: indexLockDepth === 0 });
+  return rebuildIndex({ persist: !isInIndexLock() });
 }
 
 /**
@@ -2143,7 +2147,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_mode',
       description: '会话级记忆开关（只影响当前这次对话，换新会话自动恢复）。三档：normal 正常读写；readonly 不写新记忆但仍能读到旧的；off 不写也不再主动带出旧记忆。用户说「这次别记」「关闭跨会话记忆」「临时聊聊」时调用 set off；说「恢复记忆」时调 set normal。',
-      notes: '写 <DSH home>/memory/SESSION-MODES.json；只影响本会话；不调用模型、不花钱。',
+      notes: '写 <DSH home>/memory/SESSION-MODES.json；只影响本会话；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2193,7 +2197,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_core',
       description: '编辑核心记忆 MEMORY.md——它在每个会话的系统提示里常驻注入，务必保持精炼。action=append 在指定分节末尾追加要点；action=replace 用 text 整体替换指定分节；action=remove 删除指定分节。适合：用户画像/偏好、环境事实、项目约定这类需要"每次都记得"的长期信息。text 里的 <private>…</private> 段会被整段摘掉再写入。',
-      notes: '直接改写 <DSH home>/memory/MEMORY.md，下一次模型组装即生效；内容常驻系统提示预算（建议 <3KB）；不调用模型、不花钱。',
+      notes: '直接改写 <DSH home>/memory/MEMORY.md，下一次模型组装即生效；内容常驻系统提示预算（建议 <3KB）；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2208,7 +2212,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_search',
       description: '按关键词检索持久记忆：归档记忆（标题/标签/正文，按相关度+新鲜度排序），并在会话图谱里补一轮同类节点。需要回忆过往会话保存的细节时主动使用。',
-      notes: '只读；先查归档索引，命中不足再补会话图谱；不调用模型、不花钱。',
+      notes: '只读；先查归档索引，命中不足再补会话图谱；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2258,7 +2262,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_brief',
       description: '一次返回记忆索引与体检：核心记忆大小、归档目录（最近 8 条的标题/标签/日期/主题）、回复风格、快照、会话图谱规模与分级。判断"我记住了什么"时先调它，不要逐个工具试；它给的是目录，细节再用 memory_read。',
-      notes: '只读；返回的是索引不是正文（正文从不自动注入）；不调用模型、不花钱。',
+      notes: '只读；返回的是索引不是正文（正文从不自动注入）；' + NO_COST,
       parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
       execute: (_args, exec) => brief(graphStats, exec?.agent ?? null, bridgeCfg, graphNodes, questions, reviewSummary, checklists),
     },
@@ -2272,7 +2276,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_tier',
       description: '记忆分级与回收：把会话图谱节点按 kind 分成 🔴 高（约束/钉住）、🟡 中（决策/进度）、🟢 低（产物/索引/其他），并列出长期无人命中的 🟢 节点。action=status 查看分级与可回收数；action=collect 预演（默认 dry-run，apply=true 才执行回收）；action=restore 恢复误回收的节点。回收只是标记 retired（可逆），不删除。',
-      notes: '只读优先；collect 默认 dry-run，apply=true 才写库；回收后 30 天内可 restore 恢复，超过 30 天可能被清理（soul_recall 仍可找回）；不调用模型、不花钱。',
+      notes: '只读优先；collect 默认 dry-run，apply=true 才写库；回收后 30 天内可 restore 恢复，超过 30 天可能被清理（soul_recall 仍可找回）；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2288,7 +2292,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_sensitive',
       description: '管理「敏感」标记：list 列出被标敏感的归档笔记与图谱节点（只给标题/类别，不露正文）；pending 列出带「请复核」原因的条目；confirm 确认保留（只记复核账，不改标记）；unsensitive 按 id 撤销一条，撤销后重新进入注入与检索，并写审计。',
-      notes: 'list/pending 只读；confirm 追加复核账本并写审计；unsensitive 改写笔记 front-matter 或图谱节点位，并写 ledger；不调用模型、不花钱。',
+      notes: 'list/pending 只读；confirm 追加复核账本并写审计；unsensitive 改写笔记 front-matter 或图谱节点位，并写 ledger；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2302,7 +2306,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'memory_backup',
       description: '记忆备份与搬家：把记忆目录里可读的那部分（核心记忆、编码规范与待批、风格、踩坑教训、设置、归档笔记）打成一个 JSON 带走，换电脑或误删时用 import 放回。action=export 生成备份；action=list 看已有备份；action=import 预演或真正写入（默认只预演，file 只认备份目录里的文件名，用 list 看有哪些）。不备份 SQLite 图谱库——它是派生数据，可从这些文件重建。',
-      notes: 'export 只读已知文件、不遍历整个目录；import 默认 dry-run，apply=true 才写，写前自动快照；不调用模型、不花钱。',
+      notes: 'export 只读已知文件、不遍历整个目录；import 默认 dry-run，apply=true 才写，写前自动快照；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2381,7 +2385,7 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     {
       name: 'persona',
       description: '读取或设置 AI 的回复风格（与 MEMORY.md 并列的持久偏好，注入每个会话的系统提示）。action=get 查看当前风格与全部预设；action=set 切换到某个预设；action=custom 写入自定义风格文本；action=disable 停用风格注入。仅在用户明确要求改变回复风格、或表达长期语气偏好时调用。',
-      notes: '写入 <DSH home>/memory/PERSONA.md，下一次模型组装生效；不调用模型、不花钱。',
+      notes: '写入 <DSH home>/memory/PERSONA.md，下一次模型组装生效；' + NO_COST,
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -2506,14 +2510,14 @@ export function registerCoreMemory(ctx, { graphSearch = null, graphStats = null,
     }] : []),
     ...(handoff ? [{
       name: 'memory_handoff',
-      description: '项目交接卡：显式调用时一次性返回当前项目的最近结论标题、核心分节、未闭合问题、待复核约束与交付规格完成度。只给标题与计数，不给正文；不进入每轮系统提示，不调用模型、不花钱。',
+      description: '项目交接卡：显式调用时一次性返回当前项目的最近结论标题、核心分节、未闭合问题、待复核约束与交付规格完成度。只给标题与计数，不给正文；不进入每轮系统提示，' + NO_COST,
       notes: '只读；按当前项目 scope 隔离；memory.handoff=false 时不注册本工具。',
       parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
       execute: (_args, exec) => handoffTool({}, exec, { questions, checklists, reviewSummary }),
     }] : []),
     ...(conflicts ? [{
       name: 'memory_conflicts',
-      description: '列出当前项目里结构相近、但数值或结论不同的活动记忆对。确定性规则，只列候选与原因，不自动取代、不删改任何记忆；是否取代由用户核对后决定。不进入每轮系统提示，不调用模型、不花钱。',
+      description: '列出当前项目里结构相近、但数值或结论不同的活动记忆对。确定性规则，只列候选与原因，不自动取代、不删改任何记忆；是否取代由用户核对后决定。不进入每轮系统提示，' + NO_COST,
       notes: '只读；输出只有 id、类别、结构键与冲突规则名，不含正文；memory.conflicts=false 时不注册本工具。',
       parameters: {
         type: 'object', additionalProperties: false,
